@@ -1,0 +1,6 @@
+{
+  "name": "BAITHAK",
+  "description": "BAITHAK — Thoughtful Seating. Beautiful Celebrations. An intelligent wedding seating solver and floorplan studio for luxury celebrations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
