@@ -1,9 +1,30 @@
+# Dependencies & builds
 node_modules/
-build/
 dist/
-coverage/
+server.js
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+backend/.env
+backend/local_env.json
+
+# Python / Backend virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# AWS SAM build artifacts
+.aws-sam/
+backend/.aws-sam/
+
+# Editor / OS
 .DS_Store
+Thumbs.db
 *.log
-.env*
-!.env.example
-.aistudio/

@@ -141,7 +141,6 @@ function matchExactOrPrefix<T extends string>(
   const exact = allowed.find((item) => item.toLowerCase() === lower);
   if (exact) return { value: exact, matched: true };
 
-  // Helpful aliases for real planner spreadsheets
   if (allowed === (VALID_DIETARY as readonly string[])) {
     if (lower === 'veg') return { value: 'Vegetarian' as T, matched: true };
     if (lower === 'jain') return { value: 'Jain (No Root/Onion/Garlic)' as T, matched: true };
@@ -173,6 +172,28 @@ function matchExactOrPrefix<T extends string>(
   }
 
   return { matched: false };
+}
+
+function normalizeWeddingSide(raw: string, category?: GuestCategory): string | undefined {
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned === 'bride' || cleaned === 'bride side' || cleaned === 'bride family') {
+    return 'Bride';
+  }
+  if (cleaned === 'groom' || cleaned === 'groom side' || cleaned === 'groom family') {
+    return 'Groom';
+  }
+  if (cleaned === 'both' || cleaned === 'mutual' || cleaned === 'shared') {
+    return 'Both';
+  }
+  if (raw.trim()) return raw.trim();
+  if (category === 'Bride Family') return 'Bride';
+  if (category === 'Groom Family') return 'Groom';
+  return undefined;
+}
+
+function parseBoolFlag(raw: string): boolean {
+  const v = raw.trim().toLowerCase();
+  return v === 'true' || v === 'yes' || v === '1';
 }
 
 function normalizeGuestKey(fullName: string, familyGroup: string): string {
@@ -222,13 +243,16 @@ export function validateAndPreviewGuestCsv(
 
   const colName = findCol(['Full Name', 'Name', 'Guest Name', 'Guest']);
   const colTitle = findCol(['Relation / Role', 'Relation', 'Role', 'Title', 'Honorific']);
-  const colCategory = findCol(['Category', 'Side', 'Group Category']);
+  const colCategory = findCol(['Category', 'Group Category', 'Side']);
+  const colSide = findCol(['Wedding Side', 'WeddingSide', 'Side']);
   const colFamily = findCol(['Family Group', 'Household', 'Family', 'Family / Social Group']);
   const colAge = findCol(['Age Group', 'Age', 'Cohort']);
   const colRsvp = findCol(['RSVP', 'RSVP Status', 'Status']);
   const colDietary = findCol(['Dietary', 'Dietary Requirement', 'Diet', 'Menu']);
   const colAccess = findCol(['Accessibility', 'Accessibility Need', 'Mobility']);
   const colPref = findCol(['Preference', 'Seating Preference']);
+  const colCold = findCol(['Cold Sensitive', 'ColdSensitive']);
+  const colVip = findCol(['VIP', 'Is VIP']);
   const colTable = findCol(['Assigned Table', 'Table']);
   const colNotes = findCol(['Notes', 'Planner Notes']);
 
@@ -264,12 +288,15 @@ export function validateAndPreviewGuestCsv(
     const rawName = get(colName);
     const rawTitle = get(colTitle);
     const rawCategory = get(colCategory);
+    const rawSide = colSide !== colCategory ? get(colSide) : get(colSide);
     const rawFamily = get(colFamily);
     const rawAge = get(colAge);
     const rawRsvp = get(colRsvp);
     const rawDietary = get(colDietary);
     const rawAccess = get(colAccess);
     const rawPref = get(colPref);
+    const rawCold = get(colCold);
+    const rawVip = get(colVip);
     const rawTable = get(colTable);
     const rawNotes = get(colNotes);
 
@@ -336,12 +363,20 @@ export function validateAndPreviewGuestCsv(
       continue;
     }
 
+    const resolvedSide = normalizeWeddingSide(
+      colSide !== colCategory ? rawSide : '',
+      categoryMatch.value
+    );
+
     const guestPayload: Omit<Guest, 'id'> = {
       fullName: rawName,
       title: rawTitle || undefined,
       category: categoryMatch.value!,
       familyGroup: resolvedFamily,
+      weddingSide: resolvedSide,
       ageGroup: ageMatch.value ?? 'Adult',
+      coldSensitive: rawCold ? parseBoolFlag(rawCold) : false,
+      isVip: rawVip ? parseBoolFlag(rawVip) : false,
       rsvpStatus: resolvedRsvp,
       dietary: dietaryMatch.value ?? 'Vegetarian',
       accessibility: accessMatch.value ?? 'None',
@@ -395,12 +430,14 @@ export function buildSampleGuestsCsv(): string {
     'Full Name',
     'Relation / Role',
     'Category',
+    'Wedding Side',
     'Family Group',
     'Age Group',
     'RSVP',
     'Dietary',
     'Accessibility',
     'Preference',
+    'Cold Sensitive',
     'Assigned Table',
   ];
   const sampleRows = [
@@ -408,36 +445,42 @@ export function buildSampleGuestsCsv(): string {
       'Nandini Kulkarni',
       'Bride Maternal Aunt',
       'Bride Family',
+      'Bride',
       'Kulkarni Household',
       'Elder (65+)',
       'Confirmed',
       'Jain (No Root/Onion/Garlic)',
       'Step-Free Seating',
       'Near Mandap / Stage',
+      'true',
       'Unassigned',
     ],
     [
       'Siddharth Kulkarni',
       'Bride Uncle',
       'Bride Family',
+      'Bride',
       'Kulkarni Household',
       'Elder (65+)',
       'Confirmed',
       'Vegetarian',
       'None',
       'Near Family Elders',
+      'false',
       'Unassigned',
     ],
     [
       'Ananya Rao',
       'College Friend',
       'Close Friends',
+      'Both',
       'Rao Circle',
       'Young Adult',
       'Pending',
       'Vegan',
       'None',
       'No Preference',
+      'false',
       'Unassigned',
     ],
   ];

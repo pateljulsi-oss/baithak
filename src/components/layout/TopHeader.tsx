@@ -1,8 +1,23 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Calendar, Check, ChevronDown, MapPin, Menu, Plus, RotateCcw, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Calendar,
+  Check,
+  ChevronDown,
+  LogIn,
+  MapPin,
+  Menu,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  User,
+  X,
+} from 'lucide-react';
 import { useBaithak } from '../../context/BaithakContext';
-import { NavSection } from '../../types/baithak';
+import { NavSection, WeddingProject } from '../../types/baithak';
 import { Modal } from '../ui/Modal';
+import { OrganiserAuthModal } from '../auth/OrganiserAuthModal';
 
 export const PRIMARY_NAV_ITEMS: Array<{
   id: NavSection;
@@ -24,15 +39,23 @@ export const TopHeader: React.FC = () => {
     activeWedding,
     activeSection,
     evaluation,
+    backendConfigured,
+    authSession,
+    isSyncingBackend,
+    refreshEventsFromBackend,
     navigateTo,
     selectWedding,
     createWedding,
+    deleteWedding,
     resetDemoData,
   } = useBaithak();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [weddingMenuOpen, setWeddingMenuOpen] = useState(false);
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [deleteConfirmTarget, setDeleteConfirmTarget] = useState<WeddingProject | null>(null);
+  const [isDeletingWedding, setIsDeletingWedding] = useState(false);
 
   const [coupleNames, setCoupleNames] = useState('');
   const [eventTitle, setEventTitle] = useState('');
@@ -57,6 +80,7 @@ export const TopHeader: React.FC = () => {
 
   const issueCount = evaluation.conflicts.length + evaluation.unassignedGuests.length;
   const seatedCount = evaluation.activeGuests.filter((g) => Boolean(g.assignedTableId)).length;
+  const isBackendSynced = Boolean(backendConfigured && authSession && activeWedding.ownerSub);
 
   const syncIndicatorToSection = useCallback((section: NavSection) => {
     const activeBtn = navButtonRefs.current[section];
@@ -156,6 +180,23 @@ export const TopHeader: React.FC = () => {
     setNewModalOpen(true);
   };
 
+  const handleRequestDeleteWedding = (target: WeddingProject) => {
+    setWeddingMenuOpen(false);
+    setMobileMenuOpen(false);
+    setDeleteConfirmTarget(target);
+  };
+
+  const handleConfirmDeleteWedding = async () => {
+    if (!deleteConfirmTarget) return;
+    setIsDeletingWedding(true);
+    try {
+      await deleteWedding(deleteConfirmTarget.id);
+      setDeleteConfirmTarget(null);
+    } finally {
+      setIsDeletingWedding(false);
+    }
+  };
+
   const handleResetDemo = () => {
     setWeddingMenuOpen(false);
     setMobileMenuOpen(false);
@@ -232,9 +273,8 @@ export const TopHeader: React.FC = () => {
   return (
     <>
       <header className="sticky top-0 z-30 border-b border-[#2A3830] bg-[#35463D] text-[#F7F3EA] no-print">
-        {/* ROW 1: Branding (Left) + Wedding/Event Selector & Mobile Menu (Right) */}
+        {/* ROW 1: Branding (Left) + Auth & Wedding Selector (Right) */}
         <div className="mx-auto flex w-full max-w-[1360px] items-center justify-between gap-3 px-3 py-3 sm:px-6 sm:pt-4 sm:pb-3.5 xl:px-8">
-          {/* LEFT: BAITHAK Wordmark + Tagline */}
           <button
             type="button"
             onClick={() => handleNavSelect('dashboard')}
@@ -248,8 +288,34 @@ export const TopHeader: React.FC = () => {
             </span>
           </button>
 
-          {/* RIGHT: Wedding/Event Selector Dropdown + Mobile Hamburger */}
           <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            {backendConfigured && (
+              <button
+                type="button"
+                onClick={() => {
+                  setWeddingMenuOpen(false);
+                  setMobileMenuOpen(false);
+                  setAuthModalOpen(true);
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[#D9C5A5]/30 bg-[#2A3830]/80 px-2.5 sm:px-3 text-xs font-medium text-[#FFFDF8] transition-colors hover:border-[#E6C794]/60 hover:bg-[#2A3830] whitespace-nowrap cursor-pointer"
+              >
+                {authSession ? (
+                  <>
+                    <User className="h-3.5 w-3.5 text-[#E6C794]" />
+                    <span className="hidden sm:inline max-w-[140px] truncate">
+                      {authSession.email}
+                    </span>
+                    <span className="sm:hidden">Account</span>
+                  </>
+                ) : (
+                  <>
+                    <LogIn className="h-3.5 w-3.5 text-[#E6C794]" />
+                    <span>Sign In</span>
+                  </>
+                )}
+              </button>
+            )}
+
             <div className="relative" ref={weddingMenuRef}>
               <button
                 ref={weddingTriggerRef}
@@ -271,7 +337,6 @@ export const TopHeader: React.FC = () => {
                 />
               </button>
 
-              {/* Wedding/Event Dropdown Menu */}
               <div
                 id="wedding-selector-menu"
                 role="menu"
@@ -285,9 +350,16 @@ export const TopHeader: React.FC = () => {
                 }`}
               >
                 <div className="pb-3 border-b border-[#D9C5A5]/60 space-y-1">
-                  <p className="text-[11px] font-medium tracking-wider text-[#B68A50] uppercase">
-                    Active Celebration
-                  </p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[11px] font-medium tracking-wider text-[#B68A50] uppercase">
+                      Active Celebration
+                    </p>
+                    <span className="font-mono text-[10px] text-[#8D7B68]">
+                      {isBackendSynced
+                        ? `Cloud Rev v${activeWedding.revision ?? 1}`
+                        : 'Local Preview'}
+                    </span>
+                  </div>
                   <p className="font-editorial text-xl font-semibold text-[#302C27] truncate">
                     {activeWedding.coupleNames}
                   </p>
@@ -313,6 +385,17 @@ export const TopHeader: React.FC = () => {
                     <span className="text-[11px] font-medium text-[#8D7B68]">
                       Switch Celebration ({weddings.length})
                     </span>
+                    {backendConfigured && authSession && (
+                      <button
+                        type="button"
+                        disabled={isSyncingBackend}
+                        onClick={() => void refreshEventsFromBackend()}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-[#35463D] hover:text-[#B68A50]"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>{isSyncingBackend ? 'Syncing' : 'Sync'}</span>
+                      </button>
+                    )}
                   </div>
                   <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
                     {weddings.map((w, idx) => {
@@ -378,11 +461,23 @@ export const TopHeader: React.FC = () => {
                     <RotateCcw className="h-3.5 w-3.5 text-[#B68A50]" />
                     <span>Reset Sample Data</span>
                   </button>
+                  <button
+                    ref={(el) => {
+                      weddingMenuItemRefs.current[weddings.length + 2] = el;
+                    }}
+                    role="menuitem"
+                    tabIndex={weddingMenuOpen ? 0 : -1}
+                    type="button"
+                    onClick={() => handleRequestDeleteWedding(activeWedding)}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#A93B32]/35 bg-[#FFFDF8] px-3 py-2 text-xs font-medium text-[#A93B32] transition-colors duration-150 hover:bg-[#A93B32]/8 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#A93B32]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Delete Active Celebration</span>
+                  </button>
                 </div>
               </div>
             </div>
 
-            {/* Mobile Hamburger Button (< sm) */}
             <button
               type="button"
               onClick={() => {
@@ -442,7 +537,6 @@ export const TopHeader: React.FC = () => {
                 );
               })}
 
-              {/* Smooth Sliding Champagne-Gold Underline */}
               {indicator.ready && (
                 <span
                   aria-hidden="true"
@@ -458,7 +552,7 @@ export const TopHeader: React.FC = () => {
         </div>
       </header>
 
-      {/* Mobile Slide-Over Navigation Drawer (< sm) */}
+      {/* Mobile Slide-Over Navigation Drawer */}
       <div
         className={`fixed inset-0 z-40 sm:hidden no-print transition-[opacity,visibility] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
           mobileMenuOpen
@@ -536,6 +630,19 @@ export const TopHeader: React.FC = () => {
           </div>
 
           <div className="border-t border-[#F7F3EA]/12 px-5 py-4 space-y-2.5">
+            {backendConfigured && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setAuthModalOpen(true);
+                }}
+                className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-md border border-[#E6C794]/40 px-3 py-2 text-xs font-medium text-[#FFFDF8] cursor-pointer"
+              >
+                <User className="h-3.5 w-3.5 text-[#E6C794]" />
+                <span>{authSession ? authSession.email : 'Sign In'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleOpenNewWeddingModal}
@@ -551,6 +658,14 @@ export const TopHeader: React.FC = () => {
             >
               <RotateCcw className="h-3.5 w-3.5" />
               <span>Reset Sample Data</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleRequestDeleteWedding(activeWedding)}
+              className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-md border border-[#A93B32]/50 px-3 py-2 text-xs font-medium text-[#F2DEC0] transition-colors hover:bg-[#A93B32]/30 cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              <span>Delete Celebration</span>
             </button>
           </div>
         </div>
@@ -624,7 +739,7 @@ export const TopHeader: React.FC = () => {
             </div>
             <div>
               <label className="block text-xs font-medium text-[#302C27] mb-1.5">
-                City & State
+                City &amp; State
               </label>
               <input
                 type="text"
@@ -652,6 +767,57 @@ export const TopHeader: React.FC = () => {
           </div>
         </form>
       </Modal>
+
+      {/* Confirm Irreversible Event Deletion Modal */}
+      <Modal
+        isOpen={Boolean(deleteConfirmTarget)}
+        onClose={() => {
+          if (!isDeletingWedding) setDeleteConfirmTarget(null);
+        }}
+        title="Delete Celebration"
+        subtitle="Permanent data removal requires confirmation."
+        maxWidthClass="max-w-md"
+      >
+        {deleteConfirmTarget && (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-[#A93B32]/35 bg-[#A93B32]/6 p-4 flex items-start gap-3">
+              <AlertTriangle className="h-5 w-5 text-[#A93B32] shrink-0 mt-0.5" />
+              <div className="text-xs text-[#302C27] space-y-1 leading-relaxed">
+                <p className="font-semibold text-[#A93B32]">
+                  Delete &ldquo;{deleteConfirmTarget.coupleNames}&rdquo;?
+                </p>
+                <p>
+                  This permanently deletes the celebration ({deleteConfirmTarget.eventTitle}), all
+                  guest and household records, seating rules, immutable plan versions, and revokes
+                  any active public Find-My-Table links.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                disabled={isDeletingWedding}
+                onClick={() => setDeleteConfirmTarget(null)}
+                className="rounded-lg border border-[#D9C5A5] px-4 py-2 text-sm font-medium text-[#302C27] hover:bg-[#F7F3EA] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingWedding}
+                onClick={() => void handleConfirmDeleteWedding()}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#A93B32] px-4 py-2 text-sm font-medium text-[#FFFDF8] hover:opacity-90 disabled:opacity-60"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>{isDeletingWedding ? 'Deleting...' : 'Permanently Delete'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <OrganiserAuthModal isOpen={authModalOpen} onClose={() => setAuthModalOpen(false)} />
     </>
   );
 };

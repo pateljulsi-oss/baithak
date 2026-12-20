@@ -19,6 +19,10 @@ import { useBaithak } from '../context/BaithakContext';
 import { isGuestActiveForSeating, suggestTablesForGuest } from '../engine/seatingSolver';
 import { VersionTimelinePanel } from '../components/versions/VersionHistoryModal';
 
+function formatOptScore(val: number | undefined): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(1) : '—';
+}
+
 export const RepairReviewPage: React.FC = () => {
   const {
     activeWedding,
@@ -77,7 +81,7 @@ export const RepairReviewPage: React.FC = () => {
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-editorial text-3xl sm:text-4xl font-semibold text-[#302C27]">
-            Repair & Review
+            Repair &amp; Review
           </h1>
           <p className="mt-1 text-sm text-[#8D7B68]">
             Compare proposed repairs side-by-side, inspect moved guests, resolve conflicts, and
@@ -184,7 +188,7 @@ export const RepairReviewPage: React.FC = () => {
           }`}
         >
           <AlertTriangle className="h-4 w-4 text-[#B4691E]" />
-          <span className="tabular-nums">Conflicts & Audit ({totalIssues})</span>
+          <span className="tabular-nums">Conflicts &amp; Audit ({totalIssues})</span>
         </button>
         <button
           type="button"
@@ -307,7 +311,7 @@ export const RepairReviewPage: React.FC = () => {
                   <p className="text-xs font-semibold text-[#8C6432]">
                     {repairProposal.adapterOrigin === 'backend-api'
                       ? 'Backend Repair Result'
-                      : 'Local Repair Preview (Mock/Local Adapter)'}{' '}
+                      : 'Local Repair Preview (Local Adapter)'}{' '}
                     · Baseline: {repairProposal.baselineLabel}
                   </p>
                   <p className="mt-0.5 text-xs text-[#302C27]">{repairProposal.adapterNotice}</p>
@@ -329,13 +333,13 @@ export const RepairReviewPage: React.FC = () => {
                     className="inline-flex items-center gap-1.5 rounded-lg bg-[#B68A50] px-4 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#9C733E]"
                   >
                     <Check className="h-3.5 w-3.5" />
-                    <span>Apply Repair & Save Version</span>
+                    <span>Apply Repair &amp; Save Version</span>
                   </button>
                 </div>
               </div>
 
-              {/* Movement Statistics Grid */}
-              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+              {/* Movement & Score Statistics Grid */}
+              <div className="grid grid-cols-2 lg:grid-cols-3 gap-3">
                 <div className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-4">
                   <p className="text-xs text-[#8D7B68]">Moved Guests</p>
                   <p className="mt-1 font-mono text-2xl font-semibold text-[#B68A50] tabular-nums">
@@ -360,10 +364,24 @@ export const RepairReviewPage: React.FC = () => {
                     {repairProposal.unchangedCount}
                   </p>
                 </div>
-                <div className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-4 col-span-2 lg:col-span-1">
-                  <p className="text-xs text-[#8D7B68]">Conflicts (Old → New)</p>
+                <div className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-4">
+                  <p className="text-xs text-[#8D7B68]">Hard Violations (Old → New)</p>
                   <p className="mt-1 font-mono text-2xl font-semibold text-[#35463D] tabular-nums">
                     {repairProposal.conflictsBefore} → {repairProposal.conflictsAfter}
+                  </p>
+                </div>
+                <div className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-4">
+                  <p className="text-xs text-[#8D7B68]">
+                    Soft Score (Old → New) · Disruption
+                  </p>
+                  <p className="mt-1 font-mono text-xl font-semibold text-[#35463D] tabular-nums">
+                    {formatOptScore(repairProposal.softScoreBefore)} →{' '}
+                    {formatOptScore(repairProposal.softScoreAfter)}
+                    {typeof repairProposal.disruptionScore === 'number' && (
+                      <span className="ml-2 text-xs font-normal text-[#8D7B68]">
+                        (Disruption: {repairProposal.disruptionScore.toFixed(1)})
+                      </span>
+                    )}
                   </p>
                 </div>
               </div>
@@ -593,7 +611,7 @@ export const RepairReviewPage: React.FC = () => {
         </section>
       )}
 
-      {/* TAB 2: Active Conflicts, Unassigned Suggestions & Readiness Audit (Preserved Stage 1) */}
+      {/* TAB 2: Active Conflicts, Unassigned Suggestions & Readiness Audit */}
       {activeTab === 'conflicts' && (
         <div className="space-y-8">
           {/* Section 1: Active Conflicts */}
@@ -607,241 +625,242 @@ export const RepairReviewPage: React.FC = () => {
                 No rule violations, accessibility mismatches, or table capacity overruns detected.
               </div>
             ) : (
-          <div className="space-y-4">
-            {evaluation.conflicts.map((conflict) => (
-              <div
-                key={conflict.id}
-                className="rounded-xl border border-[#A93B32]/35 bg-[#FFFDF8] p-5 sm:p-6 space-y-4"
-              >
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div>
-                    <p className="text-xs font-semibold text-[#A93B32]">
-                      {conflict.severity} Priority · {conflict.type.replace(/_/g, ' ')}
-                    </p>
-                    <h3 className="font-editorial mt-1 text-xl font-semibold text-[#302C27]">
-                      {conflict.title}
-                    </h3>
-                    <p className="mt-1 text-sm text-[#8D7B68]">{conflict.detail}</p>
-                  </div>
-                </div>
-
-                {/* Direct per-guest reassignment controls */}
-                <div className="border-t border-[#D9C5A5]/50 pt-4 space-y-2.5">
-                  <p className="text-xs font-medium text-[#302C27]">
-                    Quick Reassignment for Affected Guest(s):
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    {conflict.guestIds.map((gid) => {
-                      const guest = guestsMap.get(gid);
-                      if (!guest) return null;
-                      const suggestions = suggestTablesForGuest(activeWedding, gid);
-                      const topSuggestion = suggestions[0];
-
-                      return (
-                        <div
-                          key={gid}
-                          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#D9C5A5]/70 bg-[#F7F3EA]/50 px-3.5 py-2.5"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-[#302C27] truncate">
-                              {guest.fullName}
-                            </p>
-                            <p className="text-[11px] text-[#8D7B68] truncate">
-                              Currently:{' '}
-                              {guest.assignedTableId
-                                ? tablesMap.get(guest.assignedTableId)?.name ?? 'Unknown'
-                                : 'Unassigned'}
-                            </p>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2 min-w-0">
-                            {topSuggestion &&
-                              topSuggestion.table.id !== guest.assignedTableId && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    assignGuestToTable(
-                                      guest.id,
-                                      topSuggestion.table.id,
-                                      `Resolved conflict via suggestion (${topSuggestion.note})`
-                                    )
-                                  }
-                                  className="rounded-md bg-[#35463D] px-2.5 py-1.5 text-[11px] font-medium text-[#FFFDF8] hover:bg-[#2A3830] whitespace-nowrap"
-                                >
-                                  Move to {topSuggestion.table.name.split(' · ')[0]}
-                                </button>
-                              )}
-                            <select
-                              aria-label={`Reassign ${guest.fullName}`}
-                              value={guest.assignedTableId ?? ''}
-                              onChange={(e) =>
-                                assignGuestToTable(guest.id, e.target.value || null)
-                              }
-                              className="max-w-full min-w-0 rounded-md border border-[#D9C5A5] bg-[#FFFDF8] px-2 py-1.5 text-xs text-[#302C27]"
-                            >
-                              <option value="">Unassigned</option>
-                              {activeWedding.venue.tables.map((t) => (
-                                <option key={t.id} value={t.id}>
-                                  {t.name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Section 2: Unassigned Guests with Recommended Tables */}
-      <section className="space-y-4">
-        <h2 className="font-editorial text-2xl font-semibold text-[#302C27]">
-          Unassigned Guests ({evaluation.unassignedGuests.length})
-        </h2>
-
-        {evaluation.unassignedGuests.length === 0 ? (
-          <div className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-6 text-sm text-[#2E6B4E]">
-            All confirmed and pending guests are assigned to banquet tables.
-          </div>
-        ) : (
-          <div className="divide-y divide-[#D9C5A5]/60 rounded-xl border border-[#D9C5A5] bg-[#FFFDF8]">
-            {evaluation.unassignedGuests.map((guest) => {
-              const suggestions = suggestTablesForGuest(activeWedding, guest.id).slice(0, 3);
-
-              return (
-                <div
-                  key={guest.id}
-                  className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                >
-                  <div>
-                    <div className="flex items-center gap-2 text-xs text-[#8D7B68]">
-                      <span>{guest.category}</span>
-                      <span>·</span>
-                      <span>{guest.familyGroup}</span>
-                      <span>·</span>
-                      <span>RSVP: {guest.rsvpStatus}</span>
+              <div className="space-y-4">
+                {evaluation.conflicts.map((conflict) => (
+                  <div
+                    key={conflict.id}
+                    className="rounded-xl border border-[#A93B32]/35 bg-[#FFFDF8] p-5 sm:p-6 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div>
+                        <p className="text-xs font-semibold text-[#A93B32]">
+                          {conflict.severity} Priority · {conflict.type.replace(/_/g, ' ')}
+                        </p>
+                        <h3 className="font-editorial mt-1 text-xl font-semibold text-[#302C27]">
+                          {conflict.title}
+                        </h3>
+                        <p className="mt-1 text-sm text-[#8D7B68]">{conflict.detail}</p>
+                      </div>
                     </div>
-                    <p className="mt-1 text-base font-semibold text-[#302C27]">
-                      {guest.fullName}
-                    </p>
-                    <p className="mt-0.5 text-xs text-[#8D7B68]">
-                      {guest.accessibility !== 'None'
-                        ? `Accessibility: ${guest.accessibility}`
-                        : `Preference: ${guest.seatingPreference}`}{' '}
-                      · Dietary: {guest.dietary}
-                    </p>
+
+                    <div className="border-t border-[#D9C5A5]/50 pt-4 space-y-2.5">
+                      <p className="text-xs font-medium text-[#302C27]">
+                        Quick Reassignment for Affected Guest(s):
+                      </p>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {conflict.guestIds.map((gid) => {
+                          const guest = guestsMap.get(gid);
+                          if (!guest) return null;
+                          const suggestions = suggestTablesForGuest(activeWedding, gid);
+                          const topSuggestion = suggestions[0];
+
+                          return (
+                            <div
+                              key={gid}
+                              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#D9C5A5]/70 bg-[#F7F3EA]/50 px-3.5 py-2.5"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-[#302C27] truncate">
+                                  {guest.fullName}
+                                </p>
+                                <p className="text-[11px] text-[#8D7B68] truncate">
+                                  Currently:{' '}
+                                  {guest.assignedTableId
+                                    ? tablesMap.get(guest.assignedTableId)?.name ?? 'Unknown'
+                                    : 'Unassigned'}
+                                </p>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                {topSuggestion &&
+                                  topSuggestion.table.id !== guest.assignedTableId && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        assignGuestToTable(
+                                          guest.id,
+                                          topSuggestion.table.id,
+                                          `Resolved conflict via suggestion (${topSuggestion.note})`
+                                        )
+                                      }
+                                      className="rounded-md bg-[#35463D] px-2.5 py-1.5 text-[11px] font-medium text-[#FFFDF8] hover:bg-[#2A3830] whitespace-nowrap"
+                                    >
+                                      Move to {topSuggestion.table.name.split(' · ')[0]}
+                                    </button>
+                                  )}
+                                <select
+                                  aria-label={`Reassign ${guest.fullName}`}
+                                  value={guest.assignedTableId ?? ''}
+                                  onChange={(e) =>
+                                    assignGuestToTable(guest.id, e.target.value || null)
+                                  }
+                                  className="max-w-full min-w-0 rounded-md border border-[#D9C5A5] bg-[#FFFDF8] px-2 py-1.5 text-xs text-[#302C27]"
+                                >
+                                  <option value="">Unassigned</option>
+                                  {activeWedding.venue.tables.map((t) => (
+                                    <option key={t.id} value={t.id}>
+                                      {t.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
+                ))}
+              </div>
+            )}
+          </section>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {suggestions.map((s) => (
-                      <button
-                        key={s.table.id}
-                        type="button"
-                        onClick={() =>
-                          assignGuestToTable(
-                            guest.id,
-                            s.table.id,
-                            `Suggested placement (${s.note})`
-                          )
-                        }
-                        title={s.note}
-                        className="rounded-lg border border-[#D9C5A5] bg-[#F7F3EA]/70 px-3 py-2 text-left text-xs transition-colors hover:border-[#B68A50] hover:bg-[#F7F3EA]"
-                      >
-                        <span className="font-medium text-[#302C27] block">
-                          Seat at {s.table.name}
-                        </span>
-                        <span className="text-[11px] text-[#8D7B68]">{s.note}</span>
-                      </button>
-                    ))}
-
-                    <select
-                      aria-label={`Assign table for ${guest.fullName}`}
-                      value=""
-                      onChange={(e) => {
-                        if (e.target.value) assignGuestToTable(guest.id, e.target.value);
-                      }}
-                      className="rounded-lg border border-[#D9C5A5] bg-[#FFFDF8] px-3 py-2 text-xs text-[#302C27] focus:border-[#B68A50] focus:outline-none"
-                    >
-                      <option value="">Choose any table...</option>
-                      {activeWedding.venue.tables.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Section 3: Final Table Capacity & Dietary Summary */}
-      <section className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] overflow-hidden">
-        <div className="border-b border-[#D9C5A5]/60 px-6 py-4 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Users className="h-4 w-4 text-[#B68A50]" />
-            <h2 className="font-editorial text-xl font-semibold text-[#302C27]">
-              Final Table Readiness Audit
+          {/* Section 2: Unassigned Guests with Recommended Tables */}
+          <section className="space-y-4">
+            <h2 className="font-editorial text-2xl font-semibold text-[#302C27]">
+              Unassigned Guests ({evaluation.unassignedGuests.length})
             </h2>
-          </div>
-          <span className="text-xs text-[#8D7B68] tabular-nums">
-            {activeWedding.venue.tables.length} tables
-          </span>
-        </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead>
-              <tr className="border-b border-[#D9C5A5]/60 bg-[#F7F3EA]/50 text-xs font-medium text-[#8D7B68]">
-                <th className="py-3 pl-6 pr-4">Table</th>
-                <th className="py-3 px-4">Guests Seated</th>
-                <th className="py-3 px-4">Specialty Diets</th>
-                <th className="py-3 pl-4 pr-6 text-right">Status</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#D9C5A5]/45 text-xs">
-              {activeWedding.venue.tables.map((tbl) => {
-                const seated = evaluation.activeGuests.filter((g) => g.assignedTableId === tbl.id);
-                const diets = Array.from(
-                  new Set(
-                    seated
-                      .map((g) => g.dietary)
-                      .filter((d) => d !== 'None' && d !== 'Vegetarian')
-                  )
-                );
-                const over = seated.length > tbl.capacity;
+            {evaluation.unassignedGuests.length === 0 ? (
+              <div className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-6 text-sm text-[#2E6B4E]">
+                All confirmed and pending guests are assigned to banquet tables.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#D9C5A5]/60 rounded-xl border border-[#D9C5A5] bg-[#FFFDF8]">
+                {evaluation.unassignedGuests.map((guest) => {
+                  const suggestions = suggestTablesForGuest(activeWedding, guest.id).slice(0, 3);
 
-                return (
-                  <tr key={tbl.id} className="hover:bg-[#F7F3EA]/35">
-                    <td className="py-3 pl-6 pr-4 font-medium text-[#302C27]">{tbl.name}</td>
-                    <td className="py-3 px-4 font-mono tabular-nums text-[#302C27]">
-                      {seated.length} / {tbl.capacity}
-                    </td>
-                    <td className="py-3 px-4 text-[#8D7B68]">
-                      {diets.length > 0 ? diets.join(', ') : 'Standard / Vegetarian only'}
-                    </td>
-                    <td className="py-3 pl-4 pr-6 text-right font-medium">
-                      {over ? (
-                        <span className="text-[#A93B32]">Over capacity</span>
-                      ) : seated.length === 0 ? (
-                        <span className="text-[#8D7B68]">Empty</span>
-                      ) : (
-                        <span className="text-[#2E6B4E]">Ready</span>
-                      )}
-                    </td>
+                  return (
+                    <div
+                      key={guest.id}
+                      className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2 text-xs text-[#8D7B68]">
+                          <span>{guest.category}</span>
+                          <span>·</span>
+                          <span>{guest.familyGroup}</span>
+                          <span>·</span>
+                          <span>RSVP: {guest.rsvpStatus}</span>
+                        </div>
+                        <p className="mt-1 text-base font-semibold text-[#302C27]">
+                          {guest.fullName}
+                        </p>
+                        <p className="mt-0.5 text-xs text-[#8D7B68]">
+                          {guest.accessibility !== 'None'
+                            ? `Accessibility: ${guest.accessibility}`
+                            : `Preference: ${guest.seatingPreference}`}{' '}
+                          · Dietary: {guest.dietary}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {suggestions.map((s) => (
+                          <button
+                            key={s.table.id}
+                            type="button"
+                            onClick={() =>
+                              assignGuestToTable(
+                                guest.id,
+                                s.table.id,
+                                `Suggested placement (${s.note})`
+                              )
+                            }
+                            title={s.note}
+                            className="rounded-lg border border-[#D9C5A5] bg-[#F7F3EA]/70 px-3 py-2 text-left text-xs transition-colors hover:border-[#B68A50] hover:bg-[#F7F3EA]"
+                          >
+                            <span className="font-medium text-[#302C27] block">
+                              Seat at {s.table.name}
+                            </span>
+                            <span className="text-[11px] text-[#8D7B68]">{s.note}</span>
+                          </button>
+                        ))}
+
+                        <select
+                          aria-label={`Assign table for ${guest.fullName}`}
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) assignGuestToTable(guest.id, e.target.value);
+                          }}
+                          className="rounded-lg border border-[#D9C5A5] bg-[#FFFDF8] px-3 py-2 text-xs text-[#302C27] focus:border-[#B68A50] focus:outline-none"
+                        >
+                          <option value="">Choose any table...</option>
+                          {activeWedding.venue.tables.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Section 3: Final Table Capacity & Dietary Summary */}
+          <section className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] overflow-hidden">
+            <div className="border-b border-[#D9C5A5]/60 px-6 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Users className="h-4 w-4 text-[#B68A50]" />
+                <h2 className="font-editorial text-xl font-semibold text-[#302C27]">
+                  Final Table Readiness Audit
+                </h2>
+              </div>
+              <span className="text-xs text-[#8D7B68] tabular-nums">
+                {activeWedding.venue.tables.length} tables
+              </span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-[#D9C5A5]/60 bg-[#F7F3EA]/50 text-xs font-medium text-[#8D7B68]">
+                    <th className="py-3 pl-6 pr-4">Table</th>
+                    <th className="py-3 px-4">Guests Seated</th>
+                    <th className="py-3 px-4">Specialty Diets</th>
+                    <th className="py-3 pl-4 pr-6 text-right">Status</th>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
+                </thead>
+                <tbody className="divide-y divide-[#D9C5A5]/45 text-xs">
+                  {activeWedding.venue.tables.map((tbl) => {
+                    const seated = evaluation.activeGuests.filter(
+                      (g) => g.assignedTableId === tbl.id
+                    );
+                    const diets = Array.from(
+                      new Set(
+                        seated
+                          .map((g) => g.dietary)
+                          .filter((d) => d !== 'None' && d !== 'Vegetarian')
+                      )
+                    );
+                    const over = seated.length > tbl.capacity;
+
+                    return (
+                      <tr key={tbl.id} className="hover:bg-[#F7F3EA]/35">
+                        <td className="py-3 pl-6 pr-4 font-medium text-[#302C27]">{tbl.name}</td>
+                        <td className="py-3 px-4 font-mono tabular-nums text-[#302C27]">
+                          {seated.length} / {tbl.capacity}
+                        </td>
+                        <td className="py-3 px-4 text-[#8D7B68]">
+                          {diets.length > 0 ? diets.join(', ') : 'Standard / Vegetarian only'}
+                        </td>
+                        <td className="py-3 pl-4 pr-6 text-right font-medium">
+                          {over ? (
+                            <span className="text-[#A93B32]">Over capacity</span>
+                          ) : seated.length === 0 ? (
+                            <span className="text-[#8D7B68]">Empty</span>
+                          ) : (
+                            <span className="text-[#2E6B4E]">Ready</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
         </div>
       )}
 
@@ -850,7 +869,7 @@ export const RepairReviewPage: React.FC = () => {
         <section className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-6 space-y-4">
           <div>
             <h2 className="font-editorial text-2xl font-semibold text-[#302C27]">
-              Version History & Checkpoints
+              Version History &amp; Checkpoints
             </h2>
             <p className="mt-1 text-xs text-[#8D7B68]">
               Every solver run, repair pass, and manual checkpoint is logged with timestamps for

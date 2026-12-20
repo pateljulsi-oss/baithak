@@ -1,0 +1,140 @@
+{
+  "Comment": "Baithak parallel multi-seed seating optimization state machine (Winter Hacks 2026)",
+  "StartAt": "MarkJobRunningAndPrepareSeeds",
+  "States": {
+    "MarkJobRunningAndPrepareSeeds": {
+      "Type": "Task",
+      "Resource": "${PrepareSeedsFunctionArn}",
+      "TimeoutSeconds": 15,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error_info",
+          "Next": "MarkJobFailed"
+        }
+      ],
+      "Next": "RunParallelSeedSolvers"
+    },
+    "RunParallelSeedSolvers": {
+      "Type": "Map",
+      "ItemsPath": "$.candidates",
+      "MaxConcurrency": 4,
+      "ResultPath": "$.candidate_results",
+      "ItemProcessor": {
+        "ProcessorConfig": {
+          "Mode": "INLINE"
+        },
+        "StartAt": "SolveCandidateSeed",
+        "States": {
+          "SolveCandidateSeed": {
+            "Type": "Task",
+            "Resource": "${SeedWorkerFunctionArn}",
+            "TimeoutSeconds": 25,
+            "Retry": [
+              {
+                "ErrorEquals": [
+                  "Lambda.ServiceException",
+                  "Lambda.AWSLambdaException",
+                  "Lambda.TooManyRequestsException"
+                ],
+                "IntervalSeconds": 1,
+                "MaxAttempts": 2,
+                "BackoffRate": 2.0
+              }
+            ],
+            "Catch": [
+              {
+                "ErrorEquals": ["States.Timeout"],
+                "ResultPath": "$.branch_error",
+                "Next": "RecordBranchTimeout"
+              },
+              {
+                "ErrorEquals": ["States.ALL"],
+                "ResultPath": "$.branch_error",
+                "Next": "RecordBranchFailure"
+              }
+            ],
+            "End": true
+          },
+          "RecordBranchTimeout": {
+            "Type": "Pass",
+            "Parameters": {
+              "seed.$": "$.seed",
+              "solver_status": "TIMEOUT",
+              "is_valid": false,
+              "hard_violations": 0,
+              "soft_score": 0,
+              "runtime_ms": 25000,
+              "error": "Candidate worker exceeded 25s AWS Lambda task timeout."
+            },
+            "End": true
+          },
+          "RecordBranchFailure": {
+            "Type": "Pass",
+            "Parameters": {
+              "seed.$": "$.seed",
+              "solver_status": "FAILED",
+              "is_valid": false,
+              "hard_violations": 0,
+              "soft_score": 0,
+              "runtime_ms": 0,
+              "error.$": "$.branch_error.Error"
+            },
+            "End": true
+          }
+        }
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error_info",
+          "Next": "MarkJobFailed"
+        }
+      ],
+      "Next": "FinalizeBestPlan"
+    },
+    "FinalizeBestPlan": {
+      "Type": "Task",
+      "Resource": "${FinalizePlanFunctionArn}",
+      "TimeoutSeconds": 20,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error_info",
+          "Next": "MarkJobFailed"
+        }
+      ],
+      "End": true
+    },
+    "MarkJobFailed": {
+      "Type": "Task",
+      "Resource": "${FailJobFunctionArn}",
+      "TimeoutSeconds": 15,
+      "End": true
+    }
+  }
+}

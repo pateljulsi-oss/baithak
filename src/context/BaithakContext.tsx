@@ -3,17 +3,26 @@ import { SEED_WEDDINGS } from '../data/seedData';
 import {
   evaluateSeatingPlan,
   EvaluationResult,
+  getGuestSeatUnits,
+  getTableWheelchairCapacity,
   isGuestActiveForSeating,
   needsStepFree,
+  resolveRuleGuestIds,
+  validateManualPlacement,
+  validateManualSwap,
 } from '../engine/seatingSolver';
 import {
   BaithakApiError,
   createBaithakServices,
   createSnapshotFromWedding,
+  PublicFindResult,
+  PublicLookupStatus,
 } from '../services/baithakApi';
 import {
   ActivityItem,
+  AuthSession,
   Guest,
+  Household,
   NavSection,
   RepairProposal,
   SeatingArea,
@@ -27,6 +36,7 @@ import {
 } from '../types/baithak';
 
 const STORAGE_KEY = 'baithak_workspace_v1';
+const AUTH_STORAGE_KEY = 'baithak_auth_session_v1';
 
 interface PersistedWorkspace {
   weddings: WeddingProject[];
@@ -43,6 +53,23 @@ interface BaithakContextValue {
   isSolving: boolean;
   isSwitchingWedding: boolean;
 
+  // Authentication & Backend Sync State
+  authSession: AuthSession | null;
+  isAuthenticating: boolean;
+  isSyncingBackend: boolean;
+  loginWithBackend: (email: string, password: string) => Promise<void>;
+  registerWithBackend: (
+    email: string,
+    password: string,
+    name?: string
+  ) => Promise<{ userConfirmed: boolean; message: string }>;
+  confirmWithBackend: (email: string, confirmationCode: string) => Promise<string>;
+  logoutFromBackend: () => Promise<void>;
+  refreshEventsFromBackend: () => Promise<void>;
+  enablePublicLookup: () => Promise<PublicLookupStatus | null>;
+  revokePublicLookup: () => Promise<PublicLookupStatus | null>;
+  findPublicSeat: (token: string, guestName: string) => Promise<PublicFindResult>;
+
   navigateTo: (section: NavSection) => void;
   navigateBack: () => void;
   selectWedding: (weddingId: string) => void;
@@ -53,6 +80,7 @@ interface BaithakContextValue {
     city: string;
     venueName: string;
   }) => void;
+  deleteWedding: (weddingId: string) => Promise<void>;
   resetDemoData: () => void;
 
   dismissToast: (id: string) => void;
@@ -88,6 +116,11 @@ interface BaithakContextValue {
     options?: { preventInvalid?: boolean }
   ) => boolean;
   toggleGuestLock: (guestId: string) => void;
+  pinTargetToTable: (
+    targetType: 'household' | 'guest',
+    targetId: string,
+    tableId: string | null
+  ) => boolean;
   clearAllUnlockedAssignments: () => void;
 
   // Rules CRUD
@@ -99,7 +132,7 @@ interface BaithakContextValue {
   // Solver
   executeSolver: (mode: 'respect_locks' | 'full_reoptimize') => Promise<void>;
 
-  // Stage 2 & 3: Repair Mode, Version History & API State (via BaithakServices adapters)
+  // Repair Mode, Version History & API State
   backendConfigured: boolean;
   backendBaseUrl?: string;
   apiError: string | null;
@@ -216,37 +249,120 @@ function loadInitialWorkspace(): PersistedWorkspace {
   };
 }
 
+function loadInitialAuthSession(): AuthSession | null {
+  try {
+    const raw = localStorage.getItem(AUTH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AuthSession>;
+    if (parsed.accessToken && parsed.email) {
+      return {
+        accessToken: parsed.accessToken,
+        email: parsed.email,
+        organiserSub: parsed.organiserSub ?? '',
+      };
+    }
+  } catch {
+    // Ignore malformed stored session
+  }
+  return null;
+}
+
 function formatNowTime(): string {
   return `Today · ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
 }
 
+function buildAssignmentsRecord(guests: Guest[]): Record<string, string | null> {
+  const map: Record<string, string | null> = {};
+  for (const g of guests) {
+    map[g.id] = g.rsvpStatus === 'Declined' ? null : g.assignedTableId ?? null;
+  }
+  return map;
+}
+
 export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const initial = useMemo(() => loadInitialWorkspace(), []);
+  const initialAuth = useMemo(() => loadInitialAuthSession(), []);
   const initialSection = useMemo(() => parseSectionFromHash(), []);
-  const services = useMemo(() => createBaithakServices(), []);
+
+  const [authSession, setAuthSession] = useState<AuthSession | null>(initialAuth);
+  const authTokenRef = useRef<string | null>(initialAuth?.accessToken ?? null);
+  authTokenRef.current = authSession?.accessToken ?? null;
+
   const [weddings, setWeddings] = useState<WeddingProject[]>(initial.weddings);
+  const weddingsRef = useRef<WeddingProject[]>(weddings);
+  weddingsRef.current = weddings;
+
   const [activeWeddingId, setActiveWeddingId] = useState<string>(initial.activeWeddingId);
   const [activeSection, setActiveSection] = useState<NavSection>(initialSection);
   const [sectionHistory, setSectionHistory] = useState<NavSection[]>([initialSection]);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [isSolving, setIsSolving] = useState(false);
   const [isSwitchingWedding, setIsSwitchingWedding] = useState(false);
+  const [isAuthenticating, setIsAuthenticating] = useState(false);
+  const [isSyncingBackend, setIsSyncingBackend] = useState(false);
   const [repairProposal, setRepairProposal] = useState<RepairProposal | null>(null);
   const [isGeneratingRepair, setIsGeneratingRepair] = useState(false);
   const [isSavingVersion, setIsSavingVersion] = useState(false);
   const [isRestoringVersion, setIsRestoringVersion] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
+
   const switchTimerRef = useRef<number | null>(null);
+  const zoneSyncTimerRef = useRef<number | null>(null);
+  const syncChainByWeddingRef = useRef<Map<string, Promise<void>>>(new Map());
+  const latestRevisionByWeddingRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     return () => {
-      if (switchTimerRef.current !== null) {
-        window.clearTimeout(switchTimerRef.current);
-      }
+      if (switchTimerRef.current !== null) window.clearTimeout(switchTimerRef.current);
+      if (zoneSyncTimerRef.current !== null) window.clearTimeout(zoneSyncTimerRef.current);
     };
   }, []);
 
   const clearApiError = useCallback(() => setApiError(null), []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const handleUnauthorized = useCallback(() => {
+    authTokenRef.current = null;
+    setAuthSession(null);
+    try {
+      localStorage.removeItem(AUTH_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    setApiError('Your organiser session expired or is unauthorized. Please sign in again.');
+  }, []);
+
+  const services = useMemo(
+    () =>
+      createBaithakServices({
+        getAccessToken: () => authTokenRef.current,
+        onUnauthorized: handleUnauthorized,
+      }),
+    [handleUnauthorized]
+  );
+
+  useEffect(() => {
+    try {
+      if (authSession) {
+        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(authSession));
+      } else {
+        localStorage.removeItem(AUTH_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }, [authSession]);
 
   useEffect(() => {
     const syncFromLocation = () => {
@@ -279,6 +395,18 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [weddings, activeWeddingId]
   );
 
+  const isBackendSyncedEvent = useCallback(
+    (wedding: WeddingProject): boolean =>
+      Boolean(services.backendConfigured && services.eventApi && authTokenRef.current && wedding.ownerSub),
+    [services.backendConfigured, services.eventApi]
+  );
+
+  const recordBackendRevision = useCallback((weddingId: string, revision?: number) => {
+    if (typeof revision === 'number' && revision >= 1) {
+      latestRevisionByWeddingRef.current.set(weddingId, revision);
+    }
+  }, []);
+
   const evaluation = useMemo(() => evaluateSeatingPlan(activeWedding), [activeWedding]);
 
   const versions = useMemo(
@@ -286,17 +414,264 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [activeWedding.versions]
   );
 
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
+  const refreshEventsFromBackend = useCallback(async () => {
+    if (!services.eventApi || !authTokenRef.current) return;
+    setIsSyncingBackend(true);
+    setApiError(null);
+    try {
+      const remoteEvents = await services.eventApi.listEvents();
+      if (remoteEvents.length > 0) {
+        for (const ev of remoteEvents) {
+          recordBackendRevision(ev.id, ev.revision);
+        }
+        setWeddings(remoteEvents);
+        setActiveWeddingId((prev) =>
+          remoteEvents.some((e) => e.id === prev) ? prev : remoteEvents[0].id
+        );
+      }
+    } catch (err) {
+      const msg =
+        err instanceof BaithakApiError ? err.message : 'Unable to load backend celebrations.';
+      setApiError(msg);
+      pushToast({ type: 'error', title: 'Backend sync failed', description: msg });
+    } finally {
+      setIsSyncingBackend(false);
+    }
+  }, [pushToast, recordBackendRevision, services.eventApi]);
 
-  const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
-    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
-  }, []);
+  useEffect(() => {
+    if (services.backendConfigured && authSession?.accessToken) {
+      void refreshEventsFromBackend();
+    }
+  }, [services.backendConfigured, authSession?.accessToken, refreshEventsFromBackend]);
+
+  const handleBackendSyncError = useCallback(
+    (err: unknown, title: string, eventId?: string) => {
+      const msg =
+        err instanceof BaithakApiError ? err.message : 'Failed to synchronize with backend API.';
+      setApiError(msg);
+      pushToast({ type: 'error', title, description: msg });
+      if (err instanceof BaithakApiError && err.code === 'REVISION_CONFLICT' && eventId && services.eventApi) {
+        void services.eventApi
+          .getEvent(eventId)
+          .then((fresh) => {
+            recordBackendRevision(fresh.id, fresh.revision);
+            setWeddings((prev) => prev.map((w) => (w.id === fresh.id ? fresh : w)));
+          })
+          .catch(() => {});
+      }
+    },
+    [pushToast, recordBackendRevision, services.eventApi]
+  );
+
+  const enqueueBackendSync = useCallback(
+    (
+      weddingId: string,
+      errorTitle: string,
+      task: (expectedRevision: number) => Promise<void>
+    ) => {
+      const prev = syncChainByWeddingRef.current.get(weddingId) ?? Promise.resolve();
+      const next = prev
+        .catch(() => {})
+        .then(async () => {
+          const currentWedding = weddingsRef.current.find((w) => w.id === weddingId);
+          if (!currentWedding || !authTokenRef.current || !currentWedding.ownerSub) return;
+          const expectedRevision =
+            latestRevisionByWeddingRef.current.get(weddingId) ?? currentWedding.revision ?? 1;
+          try {
+            await task(expectedRevision);
+          } catch (err) {
+            handleBackendSyncError(err, errorTitle, weddingId);
+          }
+        });
+      syncChainByWeddingRef.current.set(weddingId, next);
+    },
+    [handleBackendSyncError]
+  );
+
+  const loginWithBackend = useCallback(
+    async (email: string, password: string) => {
+      if (!services.authApi) {
+        throw new BaithakApiError('Backend API URL is not configured.', 'NOT_FOUND');
+      }
+      setIsAuthenticating(true);
+      setApiError(null);
+      try {
+        const session = await services.authApi.login({ email, password });
+        authTokenRef.current = session.accessToken;
+        setAuthSession(session);
+        pushToast({
+          type: 'success',
+          title: 'Signed in',
+          description: `Authenticated as ${session.email}`,
+        });
+      } catch (err) {
+        const msg = err instanceof BaithakApiError ? err.message : 'Sign-in failed.';
+        setApiError(msg);
+        throw err;
+      } finally {
+        setIsAuthenticating(false);
+      }
+    },
+    [pushToast, services.authApi]
+  );
+
+  const registerWithBackend = useCallback(
+    async (email: string, password: string, name?: string) => {
+      if (!services.authApi) {
+        throw new BaithakApiError('Backend API URL is not configured.', 'NOT_FOUND');
+      }
+      setIsAuthenticating(true);
+      setApiError(null);
+      try {
+        const res = await services.authApi.register({ email, password, name });
+        pushToast({
+          type: 'success',
+          title: res.userConfirmed ? 'Account created' : 'Confirmation required',
+          description: res.message,
+        });
+        return { userConfirmed: res.userConfirmed, message: res.message };
+      } catch (err) {
+        const msg = err instanceof BaithakApiError ? err.message : 'Registration failed.';
+        setApiError(msg);
+        throw err;
+      } finally {
+        setIsAuthenticating(false);
+      }
+    },
+    [pushToast, services.authApi]
+  );
+
+  const confirmWithBackend = useCallback(
+    async (email: string, confirmationCode: string) => {
+      if (!services.authApi) {
+        throw new BaithakApiError('Backend API URL is not configured.', 'NOT_FOUND');
+      }
+      setIsAuthenticating(true);
+      setApiError(null);
+      try {
+        const res = await services.authApi.confirmRegistration({ email, confirmationCode });
+        pushToast({
+          type: 'success',
+          title: 'Email verified',
+          description: res.message,
+        });
+        return res.message;
+      } catch (err) {
+        const msg = err instanceof BaithakApiError ? err.message : 'Confirmation failed.';
+        setApiError(msg);
+        throw err;
+      } finally {
+        setIsAuthenticating(false);
+      }
+    },
+    [pushToast, services.authApi]
+  );
+
+  const logoutFromBackend = useCallback(async () => {
+    const token = authTokenRef.current;
+    try {
+      if (services.authApi && token) {
+        await services.authApi.logout(token);
+      }
+    } catch {
+      // Clear local session even if server token already expired
+    } finally {
+      authTokenRef.current = null;
+      latestRevisionByWeddingRef.current.clear();
+      syncChainByWeddingRef.current.clear();
+      setAuthSession(null);
+      setWeddings(SEED_WEDDINGS);
+      setActiveWeddingId(SEED_WEDDINGS[0].id);
+      setRepairProposal(null);
+      setApiError(null);
+      pushToast({
+        type: 'info',
+        title: 'Signed out',
+        description: 'Returned to local workspace preview.',
+      });
+    }
+  }, [pushToast, services.authApi]);
+
+  const enablePublicLookup = useCallback(async (): Promise<PublicLookupStatus | null> => {
+    if (!services.eventApi || !isBackendSyncedEvent(activeWedding)) {
+      pushToast({
+        type: 'warning',
+        title: 'Backend sign-in required',
+        description: 'Sign in to a backend-synced celebration to generate a Find-My-Table link.',
+      });
+      return null;
+    }
+    try {
+      const expectedRev =
+        latestRevisionByWeddingRef.current.get(activeWedding.id) ?? activeWedding.revision ?? 1;
+      const status = await services.eventApi.enablePublicLookup(activeWedding.id, expectedRev);
+      recordBackendRevision(activeWedding.id, status.revision);
+      setWeddings((prev) =>
+        prev.map((w) =>
+          w.id === activeWedding.id
+            ? {
+                ...w,
+                revision: status.revision,
+                publicLookupEnabled: status.publicLookupEnabled,
+              }
+            : w
+        )
+      );
+      pushToast({
+        type: 'success',
+        title: 'Public Find-My-Table link active',
+        description: 'Guests can look up only their own table name and area.',
+      });
+      return status;
+    } catch (err) {
+      handleBackendSyncError(err, 'Could not enable public lookup', activeWedding.id);
+      return null;
+    }
+  }, [activeWedding, handleBackendSyncError, isBackendSyncedEvent, pushToast, recordBackendRevision, services.eventApi]);
+
+  const revokePublicLookup = useCallback(async (): Promise<PublicLookupStatus | null> => {
+    if (!services.eventApi || !isBackendSyncedEvent(activeWedding)) return null;
+    try {
+      const expectedRev =
+        latestRevisionByWeddingRef.current.get(activeWedding.id) ?? activeWedding.revision ?? 1;
+      const status = await services.eventApi.revokePublicLookup(activeWedding.id, expectedRev);
+      recordBackendRevision(activeWedding.id, status.revision);
+      setWeddings((prev) =>
+        prev.map((w) =>
+          w.id === activeWedding.id
+            ? {
+                ...w,
+                revision: status.revision,
+                publicLookupEnabled: status.publicLookupEnabled,
+              }
+            : w
+        )
+      );
+      pushToast({
+        type: 'info',
+        title: 'Public lookup token revoked',
+        description: 'Previous guest lookup links no longer work.',
+      });
+      return status;
+    } catch (err) {
+      handleBackendSyncError(err, 'Could not revoke public lookup', activeWedding.id);
+      return null;
+    }
+  }, [activeWedding, handleBackendSyncError, isBackendSyncedEvent, pushToast, recordBackendRevision, services.eventApi]);
+
+  const findPublicSeat = useCallback(
+    async (token: string, guestName: string): Promise<PublicFindResult> => {
+      if (!services.eventApi) {
+        throw new BaithakApiError(
+          'Public guest lookup requires a configured backend API.',
+          'NOT_FOUND'
+        );
+      }
+      return services.eventApi.findPublicSeat(token, guestName);
+    },
+    [services.eventApi]
+  );
 
   const mutateWeddingById = useCallback(
     (
@@ -332,6 +707,70 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       mutateWeddingById(activeWedding.id, updater, activity);
     },
     [activeWedding.id, mutateWeddingById]
+  );
+
+  const syncVenueToBackend = useCallback(
+    (weddingId: string, nextVenue: Venue) => {
+      if (!services.eventApi || !authTokenRef.current) return;
+      const eventApi = services.eventApi;
+      enqueueBackendSync(weddingId, 'Venue sync failed', async (expectedRevision) => {
+        const saved = await eventApi.saveVenue(weddingId, nextVenue, expectedRevision);
+        recordBackendRevision(weddingId, saved.revision);
+        setWeddings((prev) =>
+          prev.map((w) =>
+            w.id === weddingId
+              ? {
+                  ...w,
+                  revision: saved.revision,
+                  venue: saved.venue,
+                }
+              : w
+          )
+        );
+      });
+    },
+    [enqueueBackendSync, recordBackendRevision, services.eventApi]
+  );
+
+  const syncGuestsToBackend = useCallback(
+    (
+      weddingId: string,
+      nextGuests: Guest[],
+      importId?: string,
+      nextHouseholds?: Household[]
+    ) => {
+      if (!services.eventApi || !authTokenRef.current) return;
+      const eventApi = services.eventApi;
+      enqueueBackendSync(weddingId, 'Guest sync failed', async (expectedRevision) => {
+        const res = await eventApi.syncHouseholdsAndGuests(
+          weddingId,
+          nextGuests,
+          expectedRevision,
+          importId,
+          nextHouseholds
+        );
+        recordBackendRevision(weddingId, res.revision);
+        setWeddings((prev) =>
+          prev.map((w) =>
+            w.id === weddingId
+              ? {
+                  ...w,
+                  revision: res.revision,
+                  households: res.households,
+                  guests: res.guests.map((rg) => {
+                    const localMatch = w.guests.find((lg) => lg.id === rg.id);
+                    return {
+                      ...rg,
+                      assignmentReason: localMatch?.assignmentReason ?? rg.assignmentReason,
+                    };
+                  }),
+                }
+              : w
+          )
+        );
+      });
+    },
+    [enqueueBackendSync, recordBackendRevision, services.eventApi]
   );
 
   const navigateTo = useCallback(
@@ -404,6 +843,84 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       city: string;
       venueName: string;
     }) => {
+      if (services.backendConfigured && services.eventApi && authTokenRef.current) {
+        const eventApi = services.eventApi;
+        void (async () => {
+          setIsSyncingBackend(true);
+          try {
+            const created = await eventApi.createEvent({
+              name: payload.eventTitle.trim() || `${payload.coupleNames.trim()} Reception`,
+              coupleNames: payload.coupleNames.trim(),
+              eventDate: payload.eventDate.trim() || 'December 2026',
+              city: payload.city.trim() || 'Udaipur, Rajasthan',
+            });
+            const initialVenue: Venue = {
+              name: payload.venueName.trim(),
+              location: payload.city.trim(),
+              totalCapacity: 16,
+              ceremonyType: 'Heritage Courtyard Banquet',
+              heroImage: '/src/assets/images/venue_sangeet_pavilion_1797432715155.jpg',
+              notes: 'Configure seating areas and banquet tables in Venue Management.',
+              areas: [
+                {
+                  id: `${created.id}-area-1`,
+                  name: 'Main Pavilion',
+                  description: 'Primary reception seating overlooking the mandap.',
+                  maxCapacity: 32,
+                  isStepFree: true,
+                  ambience: 'Covered Pavilion',
+                },
+              ],
+              tables: [
+                {
+                  id: `${created.id}-tbl-1`,
+                  name: 'Table 01 · Host Royal',
+                  areaId: `${created.id}-area-1`,
+                  capacity: 8,
+                  shape: 'royal',
+                  proximity: 'Near Stage',
+                  stepFree: true,
+                  vipReserved: true,
+                  gridPos: { col: 1, row: 1 },
+                },
+                {
+                  id: `${created.id}-tbl-2`,
+                  name: 'Table 02 · Courtyard',
+                  areaId: `${created.id}-area-1`,
+                  capacity: 8,
+                  shape: 'round',
+                  proximity: 'Central Courtyard',
+                  stepFree: true,
+                  vipReserved: false,
+                  gridPos: { col: 3, row: 1 },
+                },
+              ],
+            };
+            const withVenue = await eventApi.saveVenue(
+              created.id,
+              initialVenue,
+              created.revision ?? 1
+            );
+            recordBackendRevision(withVenue.id, withVenue.revision);
+            setWeddings((prev) => [withVenue, ...prev.filter((w) => w.ownerSub)]);
+            setActiveWeddingId(withVenue.id);
+            setRepairProposal(null);
+            setApiError(null);
+            setActiveSection('dashboard');
+            pushToast({
+              type: 'success',
+              title: 'Celebration saved to backend',
+              description: `${withVenue.coupleNames} is ready.`,
+            });
+          } catch (err) {
+            handleBackendSyncError(err, 'Could not create celebration');
+          } finally {
+            setIsSyncingBackend(false);
+          }
+        })();
+        return;
+      }
+
       const id = createId('wed');
       const newWedding: WeddingProject = {
         id,
@@ -464,6 +981,7 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
             description: 'Seat members of the same family household at one table.',
             enabled: true,
             priority: 'Required',
+            weight: 1.0,
             guestIds: [],
           },
           {
@@ -473,6 +991,7 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
             description: 'Assign mobility-priority guests exclusively to step-free tables.',
             enabled: true,
             priority: 'Required',
+            weight: 1.0,
             guestIds: [],
           },
         ],
@@ -502,10 +1021,89 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
         description: `${payload.coupleNames} is ready for venue and guest setup.`,
       });
     },
-    [pushToast]
+    [handleBackendSyncError, pushToast, recordBackendRevision, services.backendConfigured, services.eventApi]
+  );
+
+  const deleteWedding = useCallback(
+    async (weddingId: string) => {
+      const target = weddingsRef.current.find((w) => w.id === weddingId);
+      if (!target) return;
+
+      const shouldDeleteRemote = isBackendSyncedEvent(target);
+      if (shouldDeleteRemote && services.eventApi) {
+        setIsSyncingBackend(true);
+        setApiError(null);
+        try {
+          await (syncChainByWeddingRef.current.get(weddingId) ?? Promise.resolve()).catch(
+            () => {}
+          );
+          await services.eventApi.deleteEvent(weddingId);
+        } catch (err) {
+          handleBackendSyncError(err, 'Could not delete celebration', weddingId);
+          setIsSyncingBackend(false);
+          return;
+        } finally {
+          setIsSyncingBackend(false);
+        }
+      }
+
+      syncChainByWeddingRef.current.delete(weddingId);
+      latestRevisionByWeddingRef.current.delete(weddingId);
+
+      const remaining = weddingsRef.current.filter((w) => w.id !== weddingId);
+      if (remaining.length > 0) {
+        setWeddings(remaining);
+        if (activeWeddingId === weddingId) {
+          setActiveWeddingId(remaining[0].id);
+        }
+      } else {
+        const emptyId = createId('wed');
+        const emptyWedding: WeddingProject = {
+          id: emptyId,
+          coupleNames: 'New Celebration',
+          eventTitle: 'Create or configure your celebration',
+          eventDate: 'December 2026',
+          city: 'Udaipur, Rajasthan',
+          plannerName: 'Anjali Deshmukh',
+          plannerRole: 'Lead Celebration Director',
+          venue: {
+            name: 'Configured Venue',
+            location: 'Udaipur, Rajasthan',
+            totalCapacity: 0,
+            ceremonyType: 'Heritage Courtyard Banquet',
+            heroImage: '/src/assets/images/hero_udaipur_courtyard_1797432715393.jpg',
+            notes: 'Add seating areas and tables or create a new celebration from My Celebrations.',
+            areas: [],
+            tables: [],
+            zoneGrid: {},
+          },
+          households: [],
+          guests: [],
+          rules: [],
+          lastSolverRun: null,
+          activities: [],
+          versions: [],
+        };
+        setWeddings([emptyWedding]);
+        setActiveWeddingId(emptyId);
+      }
+
+      setRepairProposal(null);
+      setApiError(null);
+      pushToast({
+        type: 'info',
+        title: `Deleted ${target.coupleNames}`,
+        description: shouldDeleteRemote
+          ? 'Permanently removed event, guests, rules, plan versions, and public lookup tokens.'
+          : 'Removed celebration from local workspace.',
+      });
+    },
+    [activeWeddingId, handleBackendSyncError, isBackendSyncedEvent, pushToast, services.eventApi]
   );
 
   const resetDemoData = useCallback(() => {
+    latestRevisionByWeddingRef.current.clear();
+    syncChainByWeddingRef.current.clear();
     setWeddings(SEED_WEDDINGS);
     setActiveWeddingId(SEED_WEDDINGS[0].id);
     setRepairProposal(null);
@@ -526,6 +1124,10 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Venue CRUD
   const updateVenueDetails = useCallback(
     (patch: Partial<Omit<Venue, 'areas' | 'tables'>>) => {
+      const targetId = activeWedding.id;
+      const nextVenue: Venue = { ...activeWedding.venue, ...patch };
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       mutateActiveWedding(
         (w) => ({
           ...w,
@@ -537,14 +1139,22 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'venue',
         }
       );
+      if (shouldSync) syncVenueToBackend(targetId, nextVenue);
       pushToast({ type: 'success', title: 'Venue details saved' });
     },
-    [mutateActiveWedding, activeWedding.venue.name, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]
   );
 
   const addArea = useCallback(
     (area: Omit<SeatingArea, 'id'>) => {
       const id = createId('area');
+      const targetId = activeWedding.id;
+      const nextVenue: Venue = {
+        ...activeWedding.venue,
+        areas: [...activeWedding.venue.areas, { ...area, id }],
+      };
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       mutateActiveWedding(
         (w) => ({
           ...w,
@@ -556,13 +1166,21 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'venue',
         }
       );
+      if (shouldSync) syncVenueToBackend(targetId, nextVenue);
       pushToast({ type: 'success', title: `Added ${area.name}` });
     },
-    [mutateActiveWedding, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]
   );
 
   const updateArea = useCallback(
     (areaId: string, patch: Partial<SeatingArea>) => {
+      const targetId = activeWedding.id;
+      const nextVenue: Venue = {
+        ...activeWedding.venue,
+        areas: activeWedding.venue.areas.map((a) => (a.id === areaId ? { ...a, ...patch } : a)),
+      };
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       mutateActiveWedding(
         (w) => ({
           ...w,
@@ -577,9 +1195,10 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'venue',
         }
       );
+      if (shouldSync) syncVenueToBackend(targetId, nextVenue);
       pushToast({ type: 'success', title: 'Seating area updated' });
     },
-    [mutateActiveWedding, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]
   );
 
   const deleteArea = useCallback(
@@ -588,6 +1207,14 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const removedTableIds = new Set(
         activeWedding.venue.tables.filter((t) => t.areaId === areaId).map((t) => t.id)
       );
+      const targetId = activeWedding.id;
+      const nextVenue: Venue = {
+        ...activeWedding.venue,
+        areas: activeWedding.venue.areas.filter((a) => a.id !== areaId),
+        tables: activeWedding.venue.tables.filter((t) => t.areaId !== areaId),
+      };
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -609,49 +1236,65 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'venue',
         }
       );
+      if (shouldSync) syncVenueToBackend(targetId, nextVenue);
       pushToast({ type: 'info', title: 'Seating area removed' });
     },
-    [mutateActiveWedding, activeWedding.venue.areas, activeWedding.venue.tables, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]
   );
 
   const addTable = useCallback(
     (table: Omit<SeatingTable, 'id'>) => {
       const id = createId('tbl');
-      mutateActiveWedding(
-        (w) => {
-          let resolvedPos = table.gridPos;
-          if (!resolvedPos) {
-            const occupied = resolveTableGridPositions(w.venue.tables);
-            outer: for (let r = 0; r < GRID_ROWS; r++) {
-              for (let c = 0; c < GRID_COLS; c++) {
-                if (!occupied.has(`${r}-${c}`)) {
-                  resolvedPos = { col: c, row: r };
-                  break outer;
-                }
-              }
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
+      let resolvedPos = table.gridPos;
+      if (!resolvedPos) {
+        const occupied = resolveTableGridPositions(activeWedding.venue.tables);
+        outer: for (let r = 0; r < GRID_ROWS; r++) {
+          for (let c = 0; c < GRID_COLS; c++) {
+            if (!occupied.has(`${r}-${c}`)) {
+              resolvedPos = { col: c, row: r };
+              break outer;
             }
           }
-          return {
-            ...w,
-            venue: {
-              ...w.venue,
-              tables: [...w.venue.tables, { ...table, id, gridPos: resolvedPos }],
-            },
-          };
-        },
+        }
+      }
+      const nextTable: SeatingTable = { ...table, id, gridPos: resolvedPos };
+      const nextVenue: Venue = {
+        ...activeWedding.venue,
+        tables: [...activeWedding.venue.tables, nextTable],
+      };
+
+      mutateActiveWedding(
+        (w) => ({
+          ...w,
+          venue: {
+            ...w.venue,
+            tables: [...w.venue.tables, nextTable],
+          },
+        }),
         {
           action: 'Table Added',
           detail: `Configured ${table.name} (${table.capacity} seats).`,
           section: 'venue',
         }
       );
+      if (shouldSync) syncVenueToBackend(targetId, nextVenue);
       pushToast({ type: 'success', title: `Added ${table.name}` });
     },
-    [mutateActiveWedding, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]
   );
 
   const updateTable = useCallback(
     (tableId: string, patch: Partial<SeatingTable>) => {
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const nextVenue: Venue = {
+        ...activeWedding.venue,
+        tables: activeWedding.venue.tables.map((t) => (t.id === tableId ? { ...t, ...patch } : t)),
+      };
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -667,14 +1310,22 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'venue',
         }
       );
+      if (shouldSync) syncVenueToBackend(targetId, nextVenue);
       pushToast({ type: 'success', title: 'Table settings saved' });
     },
-    [mutateActiveWedding, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]
   );
 
   const deleteTable = useCallback(
     (tableId: string) => {
       const table = activeWedding.venue.tables.find((t) => t.id === tableId);
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const nextVenue: Venue = {
+        ...activeWedding.venue,
+        tables: activeWedding.venue.tables.filter((t) => t.id !== tableId),
+      };
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -695,18 +1346,21 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'venue',
         }
       );
+      if (shouldSync) syncVenueToBackend(targetId, nextVenue);
       pushToast({ type: 'info', title: 'Table removed' });
     },
-    [mutateActiveWedding, activeWedding.venue.tables, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]
   );
 
   const paintZoneCell = useCallback(
     (cellKey: string, zone: ThermalZone) => {
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       mutateActiveWedding((w) => {
         const nextGrid = { ...(w.venue.zoneGrid ?? {}) };
         nextGrid[cellKey] = zone;
 
-        // Match the exact collision-free floor grid mapping used in VenuePage
         const posMap = resolveTableGridPositions(w.venue.tables);
         const occupant = posMap.get(cellKey);
 
@@ -725,13 +1379,31 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           },
         };
       });
+
+      if (shouldSync) {
+        if (zoneSyncTimerRef.current !== null) {
+          window.clearTimeout(zoneSyncTimerRef.current);
+        }
+        zoneSyncTimerRef.current = window.setTimeout(() => {
+          zoneSyncTimerRef.current = null;
+          const latest = weddingsRef.current.find((w) => w.id === targetId);
+          if (latest && latest.ownerSub) {
+            syncVenueToBackend(targetId, latest.venue);
+          }
+        }, 450);
+      }
     },
-    [mutateActiveWedding]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, syncVenueToBackend]
   );
 
   const paintTableZone = useCallback(
     (tableId: string, zone: ThermalZone) => {
       const targetTable = activeWedding.venue.tables.find((t) => t.id === tableId);
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
+      let syncedVenue: Venue | null = null;
+
       mutateActiveWedding(
         (w) => {
           const nextGrid = { ...(w.venue.zoneGrid ?? {}) };
@@ -746,17 +1418,19 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
           const nextTables = w.venue.tables.map((t, idx) => {
             if (t.id !== tableId) return t;
-            const pos = resolvedPos ?? { col: (idx * 2) % GRID_COLS, row: Math.floor((idx * 2) / GRID_COLS) };
+            const pos =
+              resolvedPos ?? { col: (idx * 2) % GRID_COLS, row: Math.floor((idx * 2) / GRID_COLS) };
             nextGrid[`${pos.row}-${pos.col}`] = zone;
             return { ...t, thermalZone: zone, gridPos: pos };
           });
+          syncedVenue = {
+            ...w.venue,
+            zoneGrid: nextGrid,
+            tables: nextTables,
+          };
           return {
             ...w,
-            venue: {
-              ...w.venue,
-              zoneGrid: nextGrid,
-              tables: nextTables,
-            },
+            venue: syncedVenue,
           };
         },
         {
@@ -765,8 +1439,11 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'venue',
         }
       );
+      if (shouldSync && syncedVenue) {
+        syncVenueToBackend(targetId, syncedVenue);
+      }
     },
-    [activeWedding.venue.tables, mutateActiveWedding]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, syncVenueToBackend]
   );
 
   const moveTableGridPos = useCallback(
@@ -774,49 +1451,60 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const clampedCol = Math.max(0, Math.min(GRID_COLS - 1, col));
       const clampedRow = Math.max(0, Math.min(GRID_ROWS - 1, row));
       const targetTable = activeWedding.venue.tables.find((t) => t.id === tableId);
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
+      const cellZone = activeWedding.venue.zoneGrid?.[`${clampedRow}-${clampedCol}`];
+      const nextVenue: Venue = {
+        ...activeWedding.venue,
+        tables: activeWedding.venue.tables.map((t) =>
+          t.id === tableId
+            ? {
+                ...t,
+                gridPos: { col: clampedCol, row: clampedRow },
+                thermalZone: cellZone ?? t.thermalZone ?? 'neutral',
+              }
+            : t
+        ),
+      };
+
       mutateActiveWedding(
-        (w) => {
-          const cellZone = w.venue.zoneGrid?.[`${clampedRow}-${clampedCol}`];
-          return {
-            ...w,
-            venue: {
-              ...w.venue,
-              tables: w.venue.tables.map((t) =>
-                t.id === tableId
-                  ? {
-                      ...t,
-                      gridPos: { col: clampedCol, row: clampedRow },
-                      thermalZone: cellZone ?? t.thermalZone ?? 'neutral',
-                    }
-                  : t
-              ),
-            },
-          };
-        },
+        (w) => ({
+          ...w,
+          venue: {
+            ...w.venue,
+            tables: nextVenue.tables,
+          },
+        }),
         {
           action: 'Table Repositioned',
           detail: `Moved ${targetTable?.name ?? 'table'} on venue floor grid.`,
           section: 'venue',
         }
       );
+      if (shouldSync) syncVenueToBackend(targetId, nextVenue);
       pushToast({
         type: 'success',
         title: 'Table position updated',
         description: targetTable?.name,
       });
     },
-    [activeWedding.venue.tables, mutateActiveWedding, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]
   );
 
   const resetVenueZones = useCallback(() => {
+    const targetId = activeWedding.id;
+    const shouldSync = isBackendSyncedEvent(activeWedding);
+    const nextVenue: Venue = {
+      ...activeWedding.venue,
+      zoneGrid: {},
+      tables: activeWedding.venue.tables.map((t) => ({ ...t, thermalZone: 'neutral' })),
+    };
+
     mutateActiveWedding(
       (w) => ({
         ...w,
-        venue: {
-          ...w.venue,
-          zoneGrid: {},
-          tables: w.venue.tables.map((t) => ({ ...t, thermalZone: 'neutral' })),
-        },
+        venue: nextVenue,
       }),
       {
         action: 'Venue Zones Reset',
@@ -824,17 +1512,23 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
         section: 'venue',
       }
     );
+    if (shouldSync) syncVenueToBackend(targetId, nextVenue);
     pushToast({
       type: 'info',
       title: 'Venue zones reset',
       description: 'All floor cells and tables restored to Neutral.',
     });
-  }, [mutateActiveWedding, pushToast]);
+  }, [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncVenueToBackend]);
 
   // Guest CRUD
   const addGuest = useCallback(
     (guest: Omit<Guest, 'id'>) => {
       const id = createId('g');
+      const newGuest: Guest = { ...guest, id };
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const nextGuests = [newGuest, ...activeWedding.guests];
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -847,9 +1541,10 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'guests',
         }
       );
+      if (shouldSync) syncGuestsToBackend(targetId, nextGuests, undefined, activeWedding.households);
       pushToast({ type: 'success', title: `${guest.fullName} added to guest list` });
     },
-    [mutateActiveWedding, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncGuestsToBackend]
   );
 
   const importGuests = useCallback(
@@ -860,6 +1555,9 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
         ...g,
         id: `g-imp-${stamp}-${idx}`,
       }));
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const nextGuests = [...newGuests, ...activeWedding.guests];
 
       setRepairProposal(null);
       mutateActiveWedding(
@@ -890,17 +1588,32 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'guests',
         }
       );
+      if (shouldSync) {
+        syncGuestsToBackend(targetId, nextGuests, `imp-${stamp}`, activeWedding.households);
+      }
       pushToast({
         type: 'success',
         title: `Imported ${newGuests.length} guest(s)`,
         description: fileName ? `Source: ${fileName}` : 'Added to guest directory.',
       });
     },
-    [mutateActiveWedding, pushToast, services.versionApi.kind]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, services.versionApi.kind, syncGuestsToBackend]
   );
 
   const updateGuest = useCallback(
     (guestId: string, patch: Partial<Guest>) => {
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const nextGuests = activeWedding.guests.map((g) => {
+        if (g.id !== guestId) return g;
+        const next = { ...g, ...patch };
+        if (next.rsvpStatus === 'Declined' || !next.assignedTableId) {
+          next.assignedTableId = null;
+          next.lockedSeat = false;
+        }
+        return next;
+      });
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -921,14 +1634,18 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'guests',
         }
       );
+      if (shouldSync) syncGuestsToBackend(targetId, nextGuests, undefined, activeWedding.households);
       pushToast({ type: 'success', title: 'Guest details updated' });
     },
-    [mutateActiveWedding, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncGuestsToBackend]
   );
 
   const deleteGuest = useCallback(
     (guestId: string) => {
       const guest = activeWedding.guests.find((g) => g.id === guestId);
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -945,9 +1662,23 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'guests',
         }
       );
+      if (shouldSync && services.eventApi) {
+        const eventApi = services.eventApi;
+        enqueueBackendSync(targetId, 'Could not remove guest', async (expectedRevision) => {
+          const res = await eventApi.deleteGuest(targetId, guestId, expectedRevision);
+          recordBackendRevision(targetId, res.revision);
+          setWeddings((prev) =>
+            prev.map((w) =>
+              w.id === targetId
+                ? { ...w, revision: res.revision, households: res.households, guests: res.guests }
+                : w
+            )
+          );
+        });
+      }
       pushToast({ type: 'info', title: `${guest?.fullName ?? 'Guest'} removed` });
     },
-    [mutateActiveWedding, activeWedding.guests, pushToast]
+    [activeWedding, enqueueBackendSync, isBackendSyncedEvent, mutateActiveWedding, pushToast, recordBackendRevision, services.eventApi]
   );
 
   const assignGuestToTable = useCallback(
@@ -955,78 +1686,44 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       guestId: string,
       tableId: string | null,
       reason?: string,
-      options?: { preventInvalid?: boolean }
+      _options?: { preventInvalid?: boolean }
     ): boolean => {
       const guest = activeWedding.guests.find((g) => g.id === guestId);
       if (!guest) return false;
 
-      const table = tableId ? activeWedding.venue.tables.find((t) => t.id === tableId) : null;
-      if (tableId && !table) return false;
-
-      if (guest.rsvpStatus === 'Declined' && tableId !== null) {
+      const check = validateManualPlacement(activeWedding, guestId, tableId);
+      if (!check.valid) {
         pushToast({
           type: 'warning',
-          title: 'Cannot seat declined guest',
-          description: `Update ${guest.fullName}'s RSVP status before assigning a table.`,
+          title: 'Placement blocked by hard constraint',
+          description: check.reason,
         });
         return false;
       }
 
-      if (table && options?.preventInvalid) {
-        const seatedAtTarget = activeWedding.guests.filter(
-          (g) => isGuestActiveForSeating(g) && g.assignedTableId === table.id && g.id !== guestId
-        );
+      const table = tableId ? activeWedding.venue.tables.find((t) => t.id === tableId) : null;
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const previousGuests = activeWedding.guests;
+      const preMoveAssignments = buildAssignmentsRecord(previousGuests);
 
-        if (seatedAtTarget.length >= table.capacity) {
-          pushToast({
-            type: 'warning',
-            title: `${table.name} is at full capacity`,
-            description: `Cannot seat ${guest.fullName} (${seatedAtTarget.length}/${table.capacity} seats filled). Disable "Placement Guard" to override.`,
-          });
-          return false;
-        }
-
-        if (needsStepFree(guest) && !table.stepFree) {
-          pushToast({
-            type: 'warning',
-            title: 'Step-free table required',
-            description: `${guest.fullName} requires ${guest.accessibility}, but ${table.name} has heritage steps.`,
-          });
-          return false;
-        }
-
-        const violatingRule = activeWedding.rules.find(
-          (r) =>
-            r.enabled &&
-            r.type === 'separate' &&
-            r.guestIds.includes(guestId) &&
-            seatedAtTarget.some((sg) => r.guestIds.includes(sg.id))
-        );
-        if (violatingRule) {
-          pushToast({
-            type: 'warning',
-            title: 'Separation rule conflict',
-            description: `${table.name} violates "${violatingRule.title}" for ${guest.fullName}.`,
-          });
-          return false;
-        }
-      }
+      const nextGuests = activeWedding.guests.map((g) =>
+        g.id === guestId
+          ? {
+              ...g,
+              assignedTableId: tableId,
+              lockedSeat: tableId ? g.lockedSeat : false,
+              assignmentReason: tableId
+                ? reason ?? `Manually assigned to ${table?.name ?? 'table'}`
+                : undefined,
+            }
+          : g
+      );
 
       mutateActiveWedding(
         (w) => ({
           ...w,
-          guests: w.guests.map((g) =>
-            g.id === guestId
-              ? {
-                  ...g,
-                  assignedTableId: tableId,
-                  lockedSeat: tableId ? g.lockedSeat : false,
-                  assignmentReason: tableId
-                    ? reason ?? `Manually assigned to ${table?.name ?? 'table'}`
-                    : undefined,
-                }
-              : g
-          ),
+          guests: nextGuests,
         }),
         {
           action: tableId ? 'Seat Reassigned' : 'Guest Unassigned',
@@ -1037,6 +1734,59 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
         }
       );
 
+      if (shouldSync && services.eventApi) {
+        const eventApi = services.eventApi;
+        enqueueBackendSync(targetId, 'Placement sync failed', async (expectedRevision) => {
+          const authCheck = await eventApi.validatePlacement(targetId, {
+            guestId,
+            targetTableId: tableId,
+            mode: 'respect_locks',
+            currentGuestAssignments: preMoveAssignments,
+          });
+          if (!authCheck.isValid) {
+            setWeddings((prev) =>
+              prev.map((w) => (w.id === targetId ? { ...w, guests: previousGuests } : w))
+            );
+            const errText = authCheck.reason || 'Placement rejected by backend constraint validator.';
+            setApiError(errText);
+            pushToast({
+              type: 'warning',
+              title: 'Placement rejected by server validator',
+              description: errText,
+            });
+            return;
+          }
+
+          const latestHh = weddingsRef.current.find((w) => w.id === targetId)?.households;
+          const res = await eventApi.syncHouseholdsAndGuests(
+            targetId,
+            nextGuests,
+            expectedRevision,
+            undefined,
+            latestHh
+          );
+          recordBackendRevision(targetId, res.revision);
+          setWeddings((prev) =>
+            prev.map((w) =>
+              w.id === targetId
+                ? {
+                    ...w,
+                    revision: res.revision,
+                    households: res.households,
+                    guests: res.guests.map((rg) => {
+                      const localMatch = nextGuests.find((lg) => lg.id === rg.id);
+                      return {
+                        ...rg,
+                        assignmentReason: localMatch?.assignmentReason ?? rg.assignmentReason,
+                      };
+                    }),
+                  }
+                : w
+            )
+          );
+        });
+      }
+
       pushToast({
         type: 'success',
         title: tableId ? `Seated at ${table?.name ?? 'table'}` : 'Moved to unassigned',
@@ -1044,111 +1794,62 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
       return true;
     },
-    [activeWedding.guests, activeWedding.rules, activeWedding.venue.tables, mutateActiveWedding, pushToast]
+    [
+      activeWedding,
+      enqueueBackendSync,
+      isBackendSyncedEvent,
+      mutateActiveWedding,
+      pushToast,
+      recordBackendRevision,
+      services.eventApi,
+    ]
   );
 
   const swapGuests = useCallback(
-    (guestAId: string, guestBId: string, options?: { preventInvalid?: boolean }): boolean => {
+    (guestAId: string, guestBId: string, _options?: { preventInvalid?: boolean }): boolean => {
       const guestA = activeWedding.guests.find((g) => g.id === guestAId);
       const guestB = activeWedding.guests.find((g) => g.id === guestBId);
-      if (!guestA || !guestB || guestAId === guestBId) return false;
+      if (!guestA || !guestB) return false;
 
-      if (guestA.rsvpStatus === 'Declined' || guestB.rsvpStatus === 'Declined') {
+      const check = validateManualSwap(activeWedding, guestAId, guestBId);
+      if (!check.valid) {
         pushToast({
           type: 'warning',
-          title: 'Cannot swap declined guest',
-          description: 'Both guests must have Confirmed or Pending RSVPs to swap seats.',
+          title: 'Seat swap blocked by hard constraint',
+          description: check.reason,
         });
         return false;
       }
 
-      if ((guestA.assignedTableId ?? null) === (guestB.assignedTableId ?? null)) {
-        pushToast({
-          type: 'info',
-          title: guestA.assignedTableId ? 'Both guests already share this table' : 'Both guests are unassigned',
-          description: 'Choose guests at different tables to swap seats.',
-        });
-        return false;
-      }
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const previousGuests = activeWedding.guests;
+      const preSwapAssignments = buildAssignmentsRecord(previousGuests);
 
-      if (options?.preventInvalid) {
-        const tableA = guestA.assignedTableId
-          ? activeWedding.venue.tables.find((t) => t.id === guestA.assignedTableId)
-          : null;
-        const tableB = guestB.assignedTableId
-          ? activeWedding.venue.tables.find((t) => t.id === guestB.assignedTableId)
-          : null;
-
-        if (tableB && needsStepFree(guestA) && !tableB.stepFree) {
-          pushToast({
-            type: 'warning',
-            title: 'Swap blocked by step-free guard',
-            description: `${guestA.fullName} requires ${guestA.accessibility}, but ${tableB.name} has heritage steps.`,
-          });
-          return false;
+      const nextGuests = activeWedding.guests.map((g) => {
+        if (g.id === guestAId) {
+          return {
+            ...g,
+            assignedTableId: guestB.assignedTableId,
+            lockedSeat: guestB.assignedTableId ? g.lockedSeat : false,
+            assignmentReason: `Swapped seats with ${guestB.fullName}`,
+          };
         }
-        if (tableA && needsStepFree(guestB) && !tableA.stepFree) {
-          pushToast({
-            type: 'warning',
-            title: 'Swap blocked by step-free guard',
-            description: `${guestB.fullName} requires ${guestB.accessibility}, but ${tableA.name} has heritage steps.`,
-          });
-          return false;
+        if (g.id === guestBId) {
+          return {
+            ...g,
+            assignedTableId: guestA.assignedTableId,
+            lockedSeat: guestA.assignedTableId ? g.lockedSeat : false,
+            assignmentReason: `Swapped seats with ${guestA.fullName}`,
+          };
         }
-
-        const checkSep = (moving: Guest, destTableId: string | null, leavingId: string) => {
-          if (!destTableId) return null;
-          const peers = activeWedding.guests.filter(
-            (g) =>
-              isGuestActiveForSeating(g) &&
-              g.assignedTableId === destTableId &&
-              g.id !== moving.id &&
-              g.id !== leavingId
-          );
-          return activeWedding.rules.find(
-            (r) =>
-              r.enabled &&
-              r.type === 'separate' &&
-              r.guestIds.includes(moving.id) &&
-              peers.some((p) => r.guestIds.includes(p.id))
-          );
-        };
-
-        const sepA = checkSep(guestA, guestB.assignedTableId, guestB.id);
-        const sepB = checkSep(guestB, guestA.assignedTableId, guestA.id);
-        if (sepA || sepB) {
-          const rule = sepA ?? sepB!;
-          pushToast({
-            type: 'warning',
-            title: 'Swap blocked by separation rule',
-            description: `Swapping violates "${rule.title}".`,
-          });
-          return false;
-        }
-      }
+        return g;
+      });
 
       mutateActiveWedding(
         (w) => ({
           ...w,
-          guests: w.guests.map((g) => {
-            if (g.id === guestAId) {
-              return {
-                ...g,
-                assignedTableId: guestB.assignedTableId,
-                lockedSeat: guestB.assignedTableId ? g.lockedSeat : false,
-                assignmentReason: `Swapped seats with ${guestB.fullName}`,
-              };
-            }
-            if (g.id === guestBId) {
-              return {
-                ...g,
-                assignedTableId: guestA.assignedTableId,
-                lockedSeat: guestA.assignedTableId ? g.lockedSeat : false,
-                assignmentReason: `Swapped seats with ${guestA.fullName}`,
-              };
-            }
-            return g;
-          }),
+          guests: nextGuests,
         }),
         {
           action: 'Guests Swapped',
@@ -1156,6 +1857,61 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'seating-plan',
         }
       );
+
+      if (shouldSync && services.eventApi) {
+        const eventApi = services.eventApi;
+        enqueueBackendSync(targetId, 'Swap sync failed', async (expectedRevision) => {
+          const authCheck = await eventApi.validatePlacement(targetId, {
+            guestId: guestAId,
+            targetTableId: null,
+            swapWithGuestId: guestBId,
+            mode: 'respect_locks',
+            currentGuestAssignments: preSwapAssignments,
+          });
+          if (!authCheck.isValid) {
+            setWeddings((prev) =>
+              prev.map((w) => (w.id === targetId ? { ...w, guests: previousGuests } : w))
+            );
+            const errText = authCheck.reason || 'Seat swap rejected by backend constraint validator.';
+            setApiError(errText);
+            pushToast({
+              type: 'warning',
+              title: 'Seat swap rejected by server validator',
+              description: errText,
+            });
+            return;
+          }
+
+          const latestHh = weddingsRef.current.find((w) => w.id === targetId)?.households;
+          const res = await eventApi.syncHouseholdsAndGuests(
+            targetId,
+            nextGuests,
+            expectedRevision,
+            undefined,
+            latestHh
+          );
+          recordBackendRevision(targetId, res.revision);
+          setWeddings((prev) =>
+            prev.map((w) =>
+              w.id === targetId
+                ? {
+                    ...w,
+                    revision: res.revision,
+                    households: res.households,
+                    guests: res.guests.map((rg) => {
+                      const localMatch = nextGuests.find((lg) => lg.id === rg.id);
+                      return {
+                        ...rg,
+                        assignmentReason: localMatch?.assignmentReason ?? rg.assignmentReason,
+                      };
+                    }),
+                  }
+                : w
+            )
+          );
+        });
+      }
+
       pushToast({
         type: 'success',
         title: 'Seats swapped',
@@ -1163,35 +1919,290 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       });
       return true;
     },
-    [activeWedding.guests, activeWedding.rules, activeWedding.venue.tables, mutateActiveWedding, pushToast]
+    [
+      activeWedding,
+      enqueueBackendSync,
+      isBackendSyncedEvent,
+      mutateActiveWedding,
+      pushToast,
+      recordBackendRevision,
+      services.eventApi,
+    ]
   );
 
   const toggleGuestLock = useCallback(
     (guestId: string) => {
       const guest = activeWedding.guests.find((g) => g.id === guestId);
       if (!guest) return;
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const nextGuests = activeWedding.guests.map((g) =>
+        g.id === guestId ? { ...g, lockedSeat: !g.lockedSeat } : g
+      );
+
       mutateActiveWedding((w) => ({
         ...w,
-        guests: w.guests.map((g) =>
-          g.id === guestId ? { ...g, lockedSeat: !g.lockedSeat } : g
-        ),
+        guests: nextGuests,
       }));
+      if (shouldSync) syncGuestsToBackend(targetId, nextGuests, undefined, activeWedding.households);
       pushToast({
         type: 'info',
         title: guest.lockedSeat ? 'Seat unlocked' : 'Seat locked',
-        description: `${guest.fullName} ${guest.lockedSeat ? 'can now be moved by the solver.' : 'will remain pinned during solver runs.'}`,
+        description: `${guest.fullName} ${
+          guest.lockedSeat
+            ? 'can now be moved by the solver.'
+            : 'will remain pinned during solver runs.'
+        }`,
       });
     },
-    [activeWedding.guests, mutateActiveWedding, pushToast]
+    [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncGuestsToBackend]
+  );
+
+  const pinTargetToTable = useCallback(
+    (
+      targetType: 'household' | 'guest',
+      targetId: string,
+      tableId: string | null
+    ): boolean => {
+      if (tableId !== null && !activeWedding.venue.tables.some((t) => t.id === tableId)) {
+        pushToast({
+          type: 'warning',
+          title: 'Invalid table selected',
+          description: 'The selected banquet table does not exist in this venue.',
+        });
+        return false;
+      }
+
+      const targetWeddingId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+      const table = tableId
+        ? activeWedding.venue.tables.find((t) => t.id === tableId) ?? null
+        : null;
+
+      let affectedHouseholdId: string | null = null;
+      let shouldUpdateHouseholdPin = false;
+      let affectedGuestIds: Set<string> = new Set();
+
+      if (targetType === 'household') {
+        const hh = (activeWedding.households ?? []).find((h) => h.id === targetId);
+        if (!hh) {
+          const matchedGuests = activeWedding.guests.filter(
+            (g) => (g.familyGroup || g.fullName) === targetId
+          );
+          if (matchedGuests.length === 0) return false;
+          affectedGuestIds = new Set(matchedGuests.map((g) => g.id));
+          affectedHouseholdId = matchedGuests[0].householdId ?? null;
+          shouldUpdateHouseholdPin = Boolean(affectedHouseholdId);
+        } else {
+          affectedHouseholdId = hh.id;
+          shouldUpdateHouseholdPin = true;
+          affectedGuestIds = new Set([
+            ...hh.guestIds,
+            ...activeWedding.guests.filter((g) => g.householdId === hh.id).map((g) => g.id),
+          ]);
+        }
+      } else {
+        const guest = activeWedding.guests.find((g) => g.id === targetId);
+        if (!guest) return false;
+        if (guest.rsvpStatus === 'Declined' && tableId !== null) {
+          pushToast({
+            type: 'warning',
+            title: 'Cannot pin declined guest',
+            description: `${guest.fullName} has declined the RSVP.`,
+          });
+          return false;
+        }
+        affectedHouseholdId = guest.householdId ?? null;
+        if (affectedHouseholdId) {
+          const hh = (activeWedding.households ?? []).find((h) => h.id === affectedHouseholdId);
+          if (hh && hh.enforceIntegrity) {
+            shouldUpdateHouseholdPin = true;
+            affectedGuestIds = new Set([
+              ...hh.guestIds,
+              ...activeWedding.guests.filter((g) => g.householdId === hh.id).map((g) => g.id),
+            ]);
+          } else {
+            shouldUpdateHouseholdPin = hh ? hh.guestIds.length <= 1 : false;
+            affectedGuestIds = new Set([guest.id]);
+          }
+        } else {
+          affectedGuestIds = new Set([guest.id]);
+        }
+      }
+
+      if (table) {
+        const movingGuests = activeWedding.guests.filter(
+          (g) => affectedGuestIds.has(g.id) && isGuestActiveForSeating(g)
+        );
+        const alreadyAtTable = activeWedding.guests.filter(
+          (g) =>
+            isGuestActiveForSeating(g) &&
+            g.assignedTableId === table.id &&
+            !affectedGuestIds.has(g.id)
+        );
+        const movingUnits = movingGuests.reduce((acc, g) => acc + getGuestSeatUnits(g), 0);
+        const seatedUnits = alreadyAtTable.reduce((acc, g) => acc + getGuestSeatUnits(g), 0);
+        if (seatedUnits + movingUnits > table.capacity) {
+          pushToast({
+            type: 'warning',
+            title: 'Cannot pin to table (capacity)',
+            description: `${table.name} needs ${movingUnits} seat unit(s), only ${Math.max(
+              0,
+              table.capacity - seatedUnits
+            )} remaining.`,
+          });
+          return false;
+        }
+
+        const movingWc = movingGuests.filter((g) => g.accessibility === 'Wheelchair Access').length;
+        const seatedWc = alreadyAtTable.filter((g) => g.accessibility === 'Wheelchair Access').length;
+        const tableWcCap = getTableWheelchairCapacity(table);
+        if (seatedWc + movingWc > tableWcCap) {
+          pushToast({
+            type: 'warning',
+            title: 'Wheelchair clearance exceeded',
+            description: `${table.name} supports at most ${tableWcCap} wheelchair space(s).`,
+          });
+          return false;
+        }
+
+        if (movingGuests.some(needsStepFree) && !table.stepFree) {
+          pushToast({
+            type: 'warning',
+            title: 'Step-free table required',
+            description: `${table.name} is not step-free for mobility-assisted guests.`,
+          });
+          return false;
+        }
+        if (
+          movingGuests.some((g) => g.coldSensitive) &&
+          (table.thermalZone ?? 'neutral') === 'draughty'
+        ) {
+          pushToast({
+            type: 'warning',
+            title: 'Draughty zone conflict',
+            description: `${table.name} is marked draughty and cannot seat cold-sensitive guests.`,
+          });
+          return false;
+        }
+
+        const sepRules = activeWedding.rules.filter(
+          (r) => r.enabled && r.type === 'separate' && r.priority === 'Required'
+        );
+        for (const r of sepRules) {
+          const ruleGuests = new Set(resolveRuleGuestIds(r, activeWedding, true));
+          const movingInRule = movingGuests.filter((g) => ruleGuests.has(g.id));
+          if (movingInRule.length === 0) continue;
+          const peersInRule = alreadyAtTable.filter((g) => ruleGuests.has(g.id));
+          if (peersInRule.length > 0 || movingInRule.length > 1) {
+            pushToast({
+              type: 'warning',
+              title: 'Separation rule conflict',
+              description: `Pinning to ${table.name} violates "${r.title}".`,
+            });
+            return false;
+          }
+        }
+      }
+
+      const nextHouseholds = (activeWedding.households ?? []).map((h) =>
+        shouldUpdateHouseholdPin && h.id === affectedHouseholdId
+          ? { ...h, pinnedTableId: tableId }
+          : h
+      );
+      const nextGuests = activeWedding.guests.map((g) => {
+        if (!affectedGuestIds.has(g.id)) return g;
+        if (tableId === null) {
+          return {
+            ...g,
+            pinnedTableId: null,
+            lockedSeat: false,
+            assignmentReason: 'Pin removed by organiser',
+          };
+        }
+        return {
+          ...g,
+          pinnedTableId: tableId,
+          assignedTableId: tableId,
+          lockedSeat: true,
+          assignmentReason: `Pinned to ${table?.name ?? tableId}`,
+        };
+      });
+
+      mutateActiveWedding(
+        (w) => ({
+          ...w,
+          households: nextHouseholds,
+          guests: nextGuests,
+        }),
+        {
+          action: tableId ? 'Table Pin Applied' : 'Table Pin Removed',
+          detail: tableId
+            ? `Pinned ${affectedGuestIds.size} guest(s) to ${table?.name ?? tableId}.`
+            : `Cleared table pin for ${affectedGuestIds.size} guest(s).`,
+          section: 'rules',
+        }
+      );
+
+      if (shouldSync && services.eventApi) {
+        const eventApi = services.eventApi;
+        const hhExists =
+          shouldUpdateHouseholdPin &&
+          affectedHouseholdId &&
+          (activeWedding.households ?? []).some((h) => h.id === affectedHouseholdId);
+        if (hhExists && affectedHouseholdId) {
+          const hhGuests = nextGuests.filter((g) => g.householdId === affectedHouseholdId);
+          enqueueBackendSync(targetWeddingId, 'Pin update failed', async (expectedRevision) => {
+            const res = await eventApi.updateHouseholdPin(
+              targetWeddingId,
+              affectedHouseholdId!,
+              tableId,
+              expectedRevision,
+              hhGuests
+            );
+            recordBackendRevision(targetWeddingId, res.revision);
+            setWeddings((prev) =>
+              prev.map((w) =>
+                w.id === targetWeddingId
+                  ? { ...w, revision: res.revision, households: res.households, guests: res.guests }
+                  : w
+              )
+            );
+          });
+        } else {
+          syncGuestsToBackend(targetWeddingId, nextGuests, undefined, nextHouseholds);
+        }
+      }
+
+      pushToast({
+        type: 'success',
+        title: tableId ? `Pinned to ${table?.name}` : 'Table pin cleared',
+      });
+      return true;
+    },
+    [
+      activeWedding,
+      enqueueBackendSync,
+      isBackendSyncedEvent,
+      mutateActiveWedding,
+      pushToast,
+      recordBackendRevision,
+      services.eventApi,
+      syncGuestsToBackend,
+    ]
   );
 
   const clearAllUnlockedAssignments = useCallback(() => {
+    const targetId = activeWedding.id;
+    const shouldSync = isBackendSyncedEvent(activeWedding);
+    const nextGuests = activeWedding.guests.map((g) =>
+      g.lockedSeat ? g : { ...g, assignedTableId: null, assignmentReason: undefined }
+    );
+
     mutateActiveWedding(
       (w) => ({
         ...w,
-        guests: w.guests.map((g) =>
-          g.lockedSeat ? g : { ...g, assignedTableId: null, assignmentReason: undefined }
-        ),
+        guests: nextGuests,
       }),
       {
         action: 'Unlocked Seats Cleared',
@@ -1199,17 +2210,21 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
         section: 'seating-plan',
       }
     );
+    if (shouldSync) syncGuestsToBackend(targetId, nextGuests, undefined, activeWedding.households);
     pushToast({
       type: 'info',
       title: 'Unlocked seats cleared',
       description: 'Locked seats were preserved.',
     });
-  }, [mutateActiveWedding, pushToast]);
+  }, [activeWedding, isBackendSyncedEvent, mutateActiveWedding, pushToast, syncGuestsToBackend]);
 
   // Rules CRUD
   const addRule = useCallback(
     (rule: Omit<SeatingRule, 'id'>) => {
       const id = createId('rule');
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -1222,26 +2237,58 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'rules',
         }
       );
+      if (shouldSync && services.eventApi) {
+        const eventApi = services.eventApi;
+        enqueueBackendSync(targetId, 'Rule sync failed', async (expectedRevision) => {
+          const res = await eventApi.addRule(targetId, { ...rule, id }, expectedRevision);
+          recordBackendRevision(targetId, res.revision);
+          setWeddings((prev) =>
+            prev.map((w) =>
+              w.id === targetId ? { ...w, revision: res.revision, rules: res.rules } : w
+            )
+          );
+        });
+      }
       pushToast({ type: 'success', title: 'Seating rule added' });
     },
-    [mutateActiveWedding, pushToast]
+    [activeWedding, enqueueBackendSync, isBackendSyncedEvent, mutateActiveWedding, pushToast, recordBackendRevision, services.eventApi]
   );
 
   const updateRule = useCallback(
     (ruleId: string, patch: Partial<SeatingRule>) => {
+      const existing = activeWedding.rules.find((r) => r.id === ruleId);
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       setRepairProposal(null);
       mutateActiveWedding((w) => ({
         ...w,
         rules: w.rules.map((r) => (r.id === ruleId ? { ...r, ...patch } : r)),
       }));
+      if (shouldSync && services.eventApi && existing) {
+        const eventApi = services.eventApi;
+        const mergedRule: SeatingRule = { ...existing, ...patch };
+        enqueueBackendSync(targetId, 'Rule update failed', async (expectedRevision) => {
+          const res = await eventApi.updateRule(targetId, mergedRule, expectedRevision);
+          recordBackendRevision(targetId, res.revision);
+          setWeddings((prev) =>
+            prev.map((w) =>
+              w.id === targetId ? { ...w, revision: res.revision, rules: res.rules } : w
+            )
+          );
+        });
+      }
       pushToast({ type: 'success', title: 'Seating rule updated' });
     },
-    [mutateActiveWedding, pushToast]
+    [activeWedding, enqueueBackendSync, isBackendSyncedEvent, mutateActiveWedding, pushToast, recordBackendRevision, services.eventApi]
   );
 
   const toggleRule = useCallback(
     (ruleId: string) => {
       const target = activeWedding.rules.find((r) => r.id === ruleId);
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -1254,13 +2301,29 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'rules',
         }
       );
+      if (shouldSync && services.eventApi && target) {
+        const eventApi = services.eventApi;
+        const toggledRule: SeatingRule = { ...target, enabled: !target.enabled };
+        enqueueBackendSync(targetId, 'Rule toggle failed', async (expectedRevision) => {
+          const res = await eventApi.updateRule(targetId, toggledRule, expectedRevision);
+          recordBackendRevision(targetId, res.revision);
+          setWeddings((prev) =>
+            prev.map((w) =>
+              w.id === targetId ? { ...w, revision: res.revision, rules: res.rules } : w
+            )
+          );
+        });
+      }
     },
-    [activeWedding.rules, mutateActiveWedding]
+    [activeWedding, enqueueBackendSync, isBackendSyncedEvent, mutateActiveWedding, recordBackendRevision, services.eventApi]
   );
 
   const deleteRule = useCallback(
     (ruleId: string) => {
       const target = activeWedding.rules.find((r) => r.id === ruleId);
+      const targetId = activeWedding.id;
+      const shouldSync = isBackendSyncedEvent(activeWedding);
+
       setRepairProposal(null);
       mutateActiveWedding(
         (w) => ({
@@ -1273,30 +2336,71 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
           section: 'rules',
         }
       );
+      if (shouldSync && services.eventApi) {
+        const eventApi = services.eventApi;
+        enqueueBackendSync(targetId, 'Rule delete failed', async (expectedRevision) => {
+          const res = await eventApi.deleteRule(targetId, ruleId, expectedRevision);
+          recordBackendRevision(targetId, res.revision);
+          setWeddings((prev) =>
+            prev.map((w) =>
+              w.id === targetId ? { ...w, revision: res.revision, rules: res.rules } : w
+            )
+          );
+        });
+      }
       pushToast({ type: 'info', title: 'Seating rule deleted' });
     },
-    [activeWedding.rules, mutateActiveWedding, pushToast]
+    [activeWedding, enqueueBackendSync, isBackendSyncedEvent, mutateActiveWedding, pushToast, recordBackendRevision, services.eventApi]
   );
 
-  // Solver execution routed via BaithakSolverApi (auto-captures pre-run baseline + solver version)
+  // Solver execution
   const executeSolver = useCallback(
     async (mode: 'respect_locks' | 'full_reoptimize') => {
       const targetWedding = activeWedding;
+      const syncedRev =
+        latestRevisionByWeddingRef.current.get(targetWedding.id) ?? targetWedding.revision;
       setIsSolving(true);
       setApiError(null);
       try {
         if (services.solverApi.kind === 'local-adapter') {
           await new Promise((resolve) => setTimeout(resolve, 260));
+        } else {
+          await (syncChainByWeddingRef.current.get(targetWedding.id) ?? Promise.resolve()).catch(
+            () => {}
+          );
         }
+        const latestWedding =
+          weddingsRef.current.find((w) => w.id === targetWedding.id) ?? targetWedding;
         const result = await services.solverApi.solveSeating({
-          wedding: targetWedding,
+          wedding: {
+            ...latestWedding,
+            revision:
+              latestRevisionByWeddingRef.current.get(latestWedding.id) ??
+              syncedRev ??
+              latestWedding.revision,
+          },
           mode,
         });
 
+        recordBackendRevision(targetWedding.id, result.revision);
         mutateWeddingById(
           targetWedding.id,
           (w) => {
             const existingVersions = w.versions ?? [];
+            if (result.versionSnapshot) {
+              const nextVersions = [
+                ...existingVersions.filter((v) => v.id !== result.versionSnapshot!.id),
+                result.versionSnapshot,
+              ].slice(-25);
+              return {
+                ...w,
+                revision: result.revision ?? w.revision,
+                guests: result.updatedGuests,
+                lastSolverRun: result.summary,
+                versions: nextVersions,
+              };
+            }
+
             const seededVersions =
               existingVersions.length === 0
                 ? [
@@ -1320,7 +2424,8 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
               nextNum,
               mode === 'respect_locks' ? 'Solver Run (Locks Preserved)' : 'Full Re-Optimization',
               'solver',
-              result.adapterOrigin
+              result.adapterOrigin,
+              result.summary.softScore
             );
 
             return {
@@ -1362,10 +2467,10 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsSolving(false);
       }
     },
-    [activeWedding, mutateWeddingById, pushToast, services.solverApi, services.versionApi.kind]
+    [activeWedding, mutateWeddingById, pushToast, recordBackendRevision, services.solverApi, services.versionApi.kind]
   );
 
-  // Repair Mode via Repair API Adapter
+  // Repair Mode
   const generateRepairProposal = useCallback(
     async (
       mode: 'respect_locks' | 'full_reoptimize' = 'respect_locks',
@@ -1375,11 +2480,20 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setIsGeneratingRepair(true);
       setApiError(null);
       try {
+        await (syncChainByWeddingRef.current.get(targetWedding.id) ?? Promise.resolve()).catch(
+          () => {}
+        );
+        const latestWedding =
+          weddingsRef.current.find((w) => w.id === targetWedding.id) ?? targetWedding;
         const baselineVersion = baselineVersionId
-          ? (targetWedding.versions ?? []).find((v) => v.id === baselineVersionId) ?? null
+          ? (latestWedding.versions ?? []).find((v) => v.id === baselineVersionId) ?? null
           : null;
         const proposal = await services.repairApi.generateRepairProposal({
-          wedding: targetWedding,
+          wedding: {
+            ...latestWedding,
+            revision:
+              latestRevisionByWeddingRef.current.get(latestWedding.id) ?? latestWedding.revision,
+          },
           mode,
           baselineVersion,
         });
@@ -1410,6 +2524,9 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const applyRepairProposal = useCallback(() => {
     if (!repairProposal) return;
     const applied = repairProposal;
+    const targetId = activeWedding.id;
+    const shouldSyncBackend =
+      isBackendSyncedEvent(activeWedding) && applied.adapterOrigin === 'backend-api';
 
     mutateActiveWedding(
       (w) => {
@@ -1474,13 +2591,39 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     );
 
+    if (shouldSyncBackend && services.eventApi) {
+      const eventApi = services.eventApi;
+      enqueueBackendSync(targetId, 'Could not save repaired plan', async (expectedRevision) => {
+        const latest = weddingsRef.current.find((w) => w.id === targetId) ?? activeWedding;
+        await services.repairApi.generateRepairProposal({
+          wedding: { ...latest, revision: expectedRevision },
+          mode: applied.mode,
+          apply: true,
+        });
+        const fresh = await eventApi.getEvent(targetId);
+        recordBackendRevision(fresh.id, fresh.revision);
+        setWeddings((prev) => prev.map((w) => (w.id === fresh.id ? fresh : w)));
+      });
+    }
+
     setRepairProposal(null);
     pushToast({
       type: 'success',
       title: 'Repaired seating plan applied',
       description: 'Saved as a new version snapshot in Version History.',
     });
-  }, [mutateActiveWedding, pushToast, repairProposal, services.versionApi.kind]);
+  }, [
+    activeWedding,
+    enqueueBackendSync,
+    isBackendSyncedEvent,
+    mutateActiveWedding,
+    pushToast,
+    recordBackendRevision,
+    repairProposal,
+    services.eventApi,
+    services.repairApi,
+    services.versionApi.kind,
+  ]);
 
   const discardRepairProposal = useCallback(() => {
     setRepairProposal(null);
@@ -1491,7 +2634,7 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   }, [pushToast]);
 
-  // Version History via Version API Adapter
+  // Version History
   const saveVersionSnapshot = useCallback(
     async (label?: string, source: SeatingVersion['source'] = 'manual') => {
       const targetWedding = activeWedding;
@@ -1547,15 +2690,33 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setIsRestoringVersion(true);
       setApiError(null);
       try {
-        const { version, restoredGuests } = await services.versionApi.restoreVersion({
-          wedding: targetWedding,
+        await (syncChainByWeddingRef.current.get(targetWedding.id) ?? Promise.resolve()).catch(
+          () => {}
+        );
+        const latestWedding =
+          weddingsRef.current.find((w) => w.id === targetWedding.id) ?? targetWedding;
+        const { version, restoredGuests, revision } = await services.versionApi.restoreVersion({
+          wedding: {
+            ...latestWedding,
+            revision:
+              latestRevisionByWeddingRef.current.get(latestWedding.id) ?? latestWedding.revision,
+          },
           versionId,
         });
 
+        recordBackendRevision(targetWedding.id, revision);
         mutateWeddingById(
           targetWedding.id,
           (w) => {
             const existing = w.versions ?? [];
+            if (services.versionApi.kind === 'backend-api') {
+              return {
+                ...w,
+                revision: revision ?? w.revision,
+                guests: restoredGuests,
+                versions: [...existing.filter((v) => v.id !== version.id), version].slice(-25),
+              };
+            }
             const nextNum =
               existing.length > 0 ? Math.max(...existing.map((v) => v.versionNumber)) + 1 : 1;
             const restoredWedding: WeddingProject = {
@@ -1602,7 +2763,7 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setIsRestoringVersion(false);
       }
     },
-    [activeWedding, mutateWeddingById, pushToast, services.versionApi]
+    [activeWedding, mutateWeddingById, pushToast, recordBackendRevision, services.versionApi]
   );
 
   const value: BaithakContextValue = {
@@ -1614,10 +2775,22 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
     toasts,
     isSolving,
     isSwitchingWedding,
+    authSession,
+    isAuthenticating,
+    isSyncingBackend,
+    loginWithBackend,
+    registerWithBackend,
+    confirmWithBackend,
+    logoutFromBackend,
+    refreshEventsFromBackend,
+    enablePublicLookup,
+    revokePublicLookup,
+    findPublicSeat,
     navigateTo,
     navigateBack,
     selectWedding,
     createWedding,
+    deleteWedding,
     resetDemoData,
     dismissToast,
     pushToast,
@@ -1639,6 +2812,7 @@ export const BaithakProvider: React.FC<{ children: React.ReactNode }> = ({ child
     assignGuestToTable,
     swapGuests,
     toggleGuestLock,
+    pinTargetToTable,
     clearAllUnlockedAssignments,
     addRule,
     updateRule,

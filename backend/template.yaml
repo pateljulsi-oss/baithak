@@ -1,0 +1,325 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Baithak - Explainable, comfort-aware wedding seating optimization backend (Winter Hacks 2026)
+
+Parameters:
+  AllowedOrigin:
+    Type: String
+    Default: "http://localhost:3000"
+    Description: Deployed frontend origin allowed by CORS (e.g., https://your-app.amplifyapp.com)
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Timeout: 30
+    MemorySize: 512
+    Architectures:
+      - x86_64
+
+Resources:
+  BaithakEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-events"
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  BaithakUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-organisers"
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Required: true
+          Mutable: true
+
+  BaithakUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-spa-client"
+      UserPoolId: !Ref BaithakUserPool
+      GenerateSecret: false
+      PreventUserExistenceErrors: ENABLED
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_SRP_AUTH
+
+  BaithakPrepareSeedsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-prepare-seeds"
+      CodeUri: .
+      Handler: app.stepfunctions_handlers.prepare_seeds_handler
+      Timeout: 15
+      Environment:
+        Variables:
+          ENVIRONMENT: prod
+          ALLOW_DEV_AUTH: "false"
+          STORAGE_BACKEND: dynamodb
+          DYNAMODB_TABLE_NAME: !Ref BaithakEventsTable
+          DYNAMODB_ENDPOINT_URL: ""
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: PrepareSeedsDynamoAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt BaithakEventsTable.Arn
+
+  BaithakSeedWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-seed-worker"
+      CodeUri: .
+      Handler: app.stepfunctions_handlers.seed_worker_handler
+      Timeout: 30
+      MemorySize: 1024
+      Environment:
+        Variables:
+          ENVIRONMENT: prod
+          ALLOW_DEV_AUTH: "false"
+          STORAGE_BACKEND: dynamodb
+          DYNAMODB_TABLE_NAME: !Ref BaithakEventsTable
+          DYNAMODB_ENDPOINT_URL: ""
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: SeedWorkerDynamoAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt BaithakEventsTable.Arn
+
+  BaithakFinalizePlanFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-finalize-plan"
+      CodeUri: .
+      Handler: app.stepfunctions_handlers.finalize_plan_handler
+      Timeout: 20
+      Environment:
+        Variables:
+          ENVIRONMENT: prod
+          ALLOW_DEV_AUTH: "false"
+          STORAGE_BACKEND: dynamodb
+          DYNAMODB_TABLE_NAME: !Ref BaithakEventsTable
+          DYNAMODB_ENDPOINT_URL: ""
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: FinalizePlanDynamoAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:ConditionCheckItem
+              Resource:
+                - !GetAtt BaithakEventsTable.Arn
+
+  BaithakFailJobFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-fail-job"
+      CodeUri: .
+      Handler: app.stepfunctions_handlers.fail_job_handler
+      Timeout: 15
+      Environment:
+        Variables:
+          ENVIRONMENT: prod
+          ALLOW_DEV_AUTH: "false"
+          STORAGE_BACKEND: dynamodb
+          DYNAMODB_TABLE_NAME: !Ref BaithakEventsTable
+          DYNAMODB_ENDPOINT_URL: ""
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: FailJobDynamoAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt BaithakEventsTable.Arn
+
+  BaithakStateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vendedlogs/states/${AWS::StackName}-parallel-solver"
+      RetentionInDays: 14
+
+  BaithakSolverStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub "${AWS::StackName}-parallel-solver"
+      DefinitionUri: statemachine/solve_parallel.asl.json
+      DefinitionSubstitutions:
+        PrepareSeedsFunctionArn: !GetAtt BaithakPrepareSeedsFunction.Arn
+        SeedWorkerFunctionArn: !GetAtt BaithakSeedWorkerFunction.Arn
+        FinalizePlanFunctionArn: !GetAtt BaithakFinalizePlanFunction.Arn
+        FailJobFunctionArn: !GetAtt BaithakFailJobFunction.Arn
+      Logging:
+        Level: ERROR
+        IncludeExecutionData: false
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt BaithakStateMachineLogGroup.Arn
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref BaithakPrepareSeedsFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref BaithakSeedWorkerFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref BaithakFinalizePlanFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref BaithakFailJobFunction
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: StepFunctionsCloudWatchLogsDelivery
+              Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+
+  BaithakHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+
+  BaithakApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      CodeUri: .
+      Handler: app.lambda_handler.handler
+      Events:
+        ApiProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaithakHttpApi
+            Path: /{proxy+}
+            Method: ANY
+        ApiRoot:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BaithakHttpApi
+            Path: /
+            Method: GET
+      Environment:
+        Variables:
+          ENVIRONMENT: prod
+          ALLOW_DEV_AUTH: "false"
+          STORAGE_BACKEND: dynamodb
+          DYNAMODB_TABLE_NAME: !Ref BaithakEventsTable
+          DYNAMODB_ENDPOINT_URL: ""
+          STEP_FUNCTIONS_STATE_MACHINE_ARN: !Ref BaithakSolverStateMachine
+          COGNITO_REGION: !Ref AWS::Region
+          COGNITO_USER_POOL_ID: !Ref BaithakUserPool
+          COGNITO_CLIENT_ID: !Ref BaithakUserPoolClient
+          CORS_ORIGINS: !Sub '["${AllowedOrigin}"]'
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: BaithakEventsTableLeastPrivilege
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:BatchWriteItem
+                - dynamodb:ConditionCheckItem
+              Resource:
+                - !GetAtt BaithakEventsTable.Arn
+            - Sid: StartSolverStateMachine
+              Effect: Allow
+              Action:
+                - states:StartExecution
+              Resource:
+                - !Ref BaithakSolverStateMachine
+
+  BaithakApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-api"
+      RetentionInDays: 14
+
+Outputs:
+  BaithakApiUrl:
+    Description: Public HTTPS base URL for the deployed Baithak API
+    Value: !Sub "https://${BaithakHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  BaithakTableName:
+    Description: DynamoDB single-table name
+    Value: !Ref BaithakEventsTable
+  BaithakFunctionName:
+    Description: AWS Lambda function name
+    Value: !Ref BaithakApiFunction
+  BaithakSolverStateMachineArn:
+    Description: AWS Step Functions parallel multi-seed solver ARN
+    Value: !Ref BaithakSolverStateMachine
+  BaithakCognitoUserPoolId:
+    Description: Amazon Cognito User Pool ID for organiser accounts
+    Value: !Ref BaithakUserPool
+  BaithakCognitoClientId:
+    Description: Amazon Cognito App Client ID
+    Value: !Ref BaithakUserPoolClient

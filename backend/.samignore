@@ -1,0 +1,9 @@
+.venv/
+tests/
+scripts/
+.pytest_cache/
+__pycache__/
+*.pyc
+.aws-sam/
+local_env.json
+.env

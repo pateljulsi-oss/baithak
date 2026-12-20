@@ -1,0 +1,14 @@
+{
+  "BaithakApiFunction": {
+    "ENVIRONMENT": "local",
+    "ALLOW_DEV_AUTH": "true",
+    "STORAGE_BACKEND": "dynamodb",
+    "DYNAMODB_TABLE_NAME": "baithak-events-local",
+    "DYNAMODB_ENDPOINT_URL": "http://host.docker.internal:8001",
+    "STEP_FUNCTIONS_STATE_MACHINE_ARN": "",
+    "COGNITO_REGION": "",
+    "COGNITO_USER_POOL_ID": "",
+    "COGNITO_CLIENT_ID": "",
+    "CORS_ORIGINS": "[\"http://localhost:3000\",\"http://127.0.0.1:3000\"]"
+  }
+}

@@ -1,0 +1,22 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment variables & secrets (NEVER commit real keys!)
+.env
+.env.*
+!.env.example
+
+# AWS SAM build artifacts
+.aws-sam/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

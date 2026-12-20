@@ -1,11 +1,37 @@
-import React, { useState } from 'react';
-import { Copy, Download, FileJson, Printer, Share2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Copy, Download, FileJson, Printer, Search, Share2, ShieldCheck, Trash2 } from 'lucide-react';
 import { useBaithak } from '../context/BaithakContext';
+import { BaithakApiError, PublicFindResult } from '../services/baithakApi';
 
 export const ShareExportPage: React.FC = () => {
-  const { activeWedding, evaluation, pushToast } = useBaithak();
+  const {
+    activeWedding,
+    evaluation,
+    backendConfigured,
+    authSession,
+    enablePublicLookup,
+    revokePublicLookup,
+    findPublicSeat,
+    pushToast,
+  } = useBaithak();
   const [includeDietary, setIncludeDietary] = useState(true);
   const [includeNotes, setIncludeNotes] = useState(true);
+
+  // Public Find-My-Table state
+  const [generatedToken, setGeneratedToken] = useState<string | null>(null);
+  const [lookupTokenInput, setLookupTokenInput] = useState('');
+  const [lookupGuestName, setLookupGuestName] = useState('');
+  const [lookupResult, setLookupResult] = useState<PublicFindResult | null>(null);
+  const [lookupError, setLookupError] = useState('');
+  const [isLookingUp, setIsLookingUp] = useState(false);
+
+  useEffect(() => {
+    setGeneratedToken(null);
+    setLookupTokenInput('');
+    setLookupGuestName('');
+    setLookupResult(null);
+    setLookupError('');
+  }, [activeWedding.id]);
 
   const areasMap = new Map(activeWedding.venue.areas.map((a) => [a.id, a]));
   const slug =
@@ -154,13 +180,58 @@ export const ShareExportPage: React.FC = () => {
         if (err instanceof DOMException && err.name === 'AbortError') {
           return;
         }
-        // Share unsupported or blocked in iframe -> copy fallback
       }
     }
     await handleCopySummary();
   };
 
+  const handleEnableLookup = async () => {
+    setLookupError('');
+    const status = await enablePublicLookup();
+    if (status?.lookupToken) {
+      setGeneratedToken(status.lookupToken);
+      setLookupTokenInput(status.lookupToken);
+    }
+  };
+
+  const handleRevokeLookup = async () => {
+    setLookupError('');
+    const status = await revokePublicLookup();
+    if (status) {
+      setGeneratedToken(null);
+      setLookupResult(null);
+    }
+  };
+
+  const handleCopyLookupToken = async () => {
+    if (!generatedToken) return;
+    try {
+      await navigator.clipboard.writeText(generatedToken);
+      pushToast({ type: 'success', title: 'Lookup token copied' });
+    } catch {
+      pushToast({ type: 'warning', title: 'Copy the token manually from the field' });
+    }
+  };
+
+  const handleTestPublicFind = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLookupError('');
+    setLookupResult(null);
+    setIsLookingUp(true);
+    try {
+      const res = await findPublicSeat(lookupTokenInput.trim(), lookupGuestName.trim());
+      setLookupResult(res);
+    } catch (err) {
+      setLookupError(
+        err instanceof BaithakApiError ? err.message : 'Unable to complete public lookup.'
+      );
+    } finally {
+      setIsLookingUp(false);
+    }
+  };
+
   const seatedTotal = evaluation.activeGuests.filter((g) => Boolean(g.assignedTableId)).length;
+  const isBackendSynced = Boolean(backendConfigured && authSession && activeWedding.ownerSub);
 
   return (
     <div className="space-y-8">
@@ -267,6 +338,158 @@ export const ShareExportPage: React.FC = () => {
             <span>Download Full JSON Backup</span>
           </button>
         </div>
+
+        {/* Privacy-Safe Public Find-My-Table Panel (Backend Mode) */}
+        {backendConfigured && (
+          <section className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#D9C5A5]/60 pb-4">
+              <div>
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#35463D]">
+                  <ShieldCheck className="h-4 w-4 text-[#B68A50]" />
+                  <span>Privacy-Safe Guest Table Lookup</span>
+                </div>
+                <h2 className="font-editorial mt-1 text-2xl font-semibold text-[#302C27]">
+                  Public Find-My-Table Token
+                </h2>
+                <p className="mt-1 text-xs text-[#8D7B68] max-w-2xl">
+                  Allows invited guests to check only their own table and seating area using a
+                  revocable event token—without exposing guest lists, dietary notes, or contact
+                  details.
+                </p>
+              </div>
+              <span
+                className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                  activeWedding.publicLookupEnabled
+                    ? 'bg-[#2E6B4E]/10 text-[#2E6B4E]'
+                    : 'bg-[#F7F3EA] text-[#8D7B68]'
+                }`}
+              >
+                {activeWedding.publicLookupEnabled ? 'Public Lookup Active' : 'Disabled'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Organiser Token Controls */}
+              <div className="lg:col-span-5 space-y-3">
+                <p className="text-xs font-semibold text-[#302C27]">Organiser Token Controls</p>
+                {!isBackendSynced ? (
+                  <p className="rounded-lg border border-[#D9C5A5] bg-[#F7F3EA]/60 p-3 text-xs text-[#8D7B68]">
+                    Sign in and select a backend-synced celebration to generate or revoke a public
+                    Find-My-Table token.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleEnableLookup()}
+                        className="rounded-lg bg-[#35463D] px-3.5 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#2A3830]"
+                      >
+                        {activeWedding.publicLookupEnabled
+                          ? 'Rotate Lookup Token'
+                          : 'Enable & Generate Token'}
+                      </button>
+                      {activeWedding.publicLookupEnabled && (
+                        <button
+                          type="button"
+                          onClick={() => void handleRevokeLookup()}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#A93B32]/40 px-3 py-2 text-xs font-medium text-[#A93B32] hover:bg-[#A93B32]/8"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          <span>Revoke</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {generatedToken && (
+                      <div className="rounded-lg border border-[#B68A50]/50 bg-[#F7F3EA]/70 p-3 space-y-1.5">
+                        <p className="text-[11px] font-medium text-[#8C6432]">
+                          Copy this token now (stored hashed on the server):
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <code className="flex-1 truncate font-mono text-xs text-[#302C27]">
+                            {generatedToken}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyLookupToken()}
+                            className="rounded border border-[#D9C5A5] bg-[#FFFDF8] px-2.5 py-1 text-[11px] font-medium text-[#302C27] hover:bg-[#F7F3EA]"
+                          >
+                            Copy
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Public Guest Lookup Form */}
+              <form onSubmit={handleTestPublicFind} className="lg:col-span-7 space-y-3">
+                <p className="text-xs font-semibold text-[#302C27]">Test Guest Seat Lookup</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    value={lookupTokenInput}
+                    onChange={(e) => setLookupTokenInput(e.target.value)}
+                    placeholder="Event lookup token"
+                    required
+                    minLength={12}
+                    className="w-full rounded-lg border border-[#D9C5A5] bg-[#FFFDF8] px-3 py-2 text-xs font-mono text-[#302C27] focus:border-[#B68A50] focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={lookupGuestName}
+                    onChange={(e) => setLookupGuestName(e.target.value)}
+                    placeholder="Guest full name (e.g., Dadi Gayatri)"
+                    required
+                    minLength={2}
+                    className="w-full rounded-lg border border-[#D9C5A5] bg-[#FFFDF8] px-3 py-2 text-xs text-[#302C27] focus:border-[#B68A50] focus:outline-none"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={isLookingUp}
+                  className="inline-flex items-center gap-2 rounded-lg border border-[#D9C5A5] bg-[#F7F3EA] px-4 py-2 text-xs font-medium text-[#302C27] hover:border-[#B68A50] disabled:opacity-60"
+                >
+                  <Search className="h-3.5 w-3.5 text-[#B68A50]" />
+                  <span>{isLookingUp ? 'Looking up...' : 'Find My Table'}</span>
+                </button>
+
+                {lookupError && (
+                  <p className="rounded-lg border border-[#A93B32]/35 bg-[#A93B32]/8 px-3 py-2 text-xs text-[#A93B32]">
+                    {lookupError}
+                  </p>
+                )}
+
+                {lookupResult && (
+                  <div
+                    className={`rounded-lg border p-3.5 text-xs ${
+                      lookupResult.found
+                        ? 'border-[#2E6B4E]/35 bg-[#2E6B4E]/5 text-[#302C27]'
+                        : 'border-[#D9C5A5] bg-[#F7F3EA]/60 text-[#8D7B68]'
+                    }`}
+                  >
+                    {lookupResult.found ? (
+                      <div className="space-y-1">
+                        <p className="font-semibold text-[#2E6B4E]">
+                          {lookupResult.guestName} · {lookupResult.eventName}
+                        </p>
+                        <p>
+                          Table: <strong>{lookupResult.tableName ?? 'Pending'}</strong>
+                          {lookupResult.areaName ? ` · Area: ${lookupResult.areaName}` : ''}
+                        </p>
+                        <p className="text-[11px] text-[#8D7B68]">{lookupResult.message}</p>
+                      </div>
+                    ) : (
+                      <p>{lookupResult.message}</p>
+                    )}
+                  </div>
+                )}
+              </form>
+            </div>
+          </section>
+        )}
       </div>
 
       {/* Print-Ready Celebration Seating Binder Sheet */}

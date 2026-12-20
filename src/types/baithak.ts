@@ -47,8 +47,14 @@ export interface Guest {
   email?: string;
   phone?: string;
   category: GuestCategory;
+  householdId?: string;
   familyGroup: string;
+  weddingSide?: string;
   ageGroup: 'Elder (65+)' | 'Adult' | 'Young Adult' | 'Child';
+  coldSensitive?: boolean;
+  seatUnits?: number;
+  companionGuestId?: string | null;
+  isVip?: boolean;
   rsvpStatus: RSVPStatus;
   dietary: DietaryRequirement;
   accessibility: AccessibilityNeed;
@@ -56,7 +62,19 @@ export interface Guest {
   notes?: string;
   assignedTableId: string | null;
   lockedSeat: boolean;
+  pinnedTableId?: string | null;
   assignmentReason?: string;
+}
+
+export interface Household {
+  id: string;
+  name: string;
+  guestIds: string[];
+  enforceIntegrity: boolean;
+  pinnedTableId?: string | null;
+  isVip: boolean;
+  importanceWeight: number;
+  notes?: string;
 }
 
 export type TableShape = 'round' | 'rectangular' | 'royal';
@@ -81,6 +99,8 @@ export interface SeatingTable {
   vipReserved: boolean;
   thermalZone?: ThermalZone;
   gridPos?: TableGridPosition;
+  wheelchairCapacity?: number;
+  nearHeater?: boolean;
 }
 
 export interface SeatingArea {
@@ -110,7 +130,15 @@ export type RuleType =
   | 'separate'
   | 'elderly_priority'
   | 'accessibility_priority'
-  | 'prefer_stage_zone';
+  | 'prefer_stage_zone'
+  | 'keep_household_together'
+  | 'companion_required'
+  | 'cold_sensitive_away_from_draughty'
+  | 'prefer_warm_seating'
+  | 'prefer_heater_proximity'
+  | 'vip_stage_proximity'
+  | 'prefer_area'
+  | 'balanced_composition';
 
 export interface SeatingRule {
   id: string;
@@ -119,8 +147,12 @@ export interface SeatingRule {
   description: string;
   enabled: boolean;
   priority: 'Required' | 'Preferred';
+  weight?: number;
   guestIds: string[];
+  householdIds?: string[];
   targetProximity?: ZoneProximity;
+  targetAreaId?: string | null;
+  minDistance?: number | null;
 }
 
 export interface ConflictItem {
@@ -148,6 +180,18 @@ export interface ActivityItem {
   section: NavSection;
 }
 
+export interface SoftScoreBreakdown {
+  totalScore?: number;
+  warmthScore?: number;
+  heaterProximityScore?: number;
+  vipStageScore?: number;
+  socialPreferenceScore?: number;
+  preferredAreaScore?: number;
+  keepApartDistanceScore?: number;
+  balanceScore?: number;
+  disruptionPenalty?: number;
+}
+
 export interface SolverRunSummary {
   ranAt: string;
   mode: 'respect_locks' | 'full_reoptimize';
@@ -157,6 +201,9 @@ export interface SolverRunSummary {
   rulesEvaluated: number;
   rulesSatisfied: number;
   notes: string;
+  solverStatus?: 'VALID' | 'INFEASIBLE' | 'TIMEOUT' | 'INVALID_INPUT';
+  runtimeMs?: number;
+  softScore?: SoftScoreBreakdown;
 }
 
 export interface SeatingVersionAssignment {
@@ -171,6 +218,7 @@ export interface SeatingVersionAssignment {
 
 export interface SeatingVersion {
   id: string;
+  backendPlanId?: string;
   versionNumber: number;
   label: string;
   createdAt: string;
@@ -183,6 +231,7 @@ export interface SeatingVersion {
     conflictCount: number;
     totalGuests: number;
   };
+  softScore?: SoftScoreBreakdown;
 }
 
 export interface MovedGuestRecord {
@@ -225,11 +274,23 @@ export interface RepairProposal {
   rulesSatisfiedBefore: number;
   rulesSatisfiedAfter: number;
   rulesEvaluated: number;
+  softScoreBefore?: number;
+  softScoreAfter?: number;
+  disruptionScore?: number;
   notes: string;
+}
+
+export interface AuthSession {
+  accessToken: string;
+  email: string;
+  organiserSub: string;
 }
 
 export interface WeddingProject {
   id: string;
+  revision?: number;
+  ownerSub?: string;
+  publicLookupEnabled?: boolean;
   coupleNames: string;
   eventTitle: string;
   eventDate: string;
@@ -237,6 +298,7 @@ export interface WeddingProject {
   plannerName: string;
   plannerRole: string;
   venue: Venue;
+  households?: Household[];
   guests: Guest[];
   rules: SeatingRule[];
   lastSolverRun: SolverRunSummary | null;

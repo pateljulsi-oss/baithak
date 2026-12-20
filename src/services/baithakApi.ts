@@ -1,10 +1,14 @@
 import {
+  BaithakAuthApi,
   BaithakBackendConfig,
+  BaithakEventApi,
   BaithakRepairApi,
   BaithakSolverApi,
   BaithakVersionApi,
 } from './baithakContracts';
 import {
+  HttpAuthAdapter,
+  HttpEventAdapter,
   HttpSeatingRepairAdapter,
   HttpSeatingSolverAdapter,
   HttpVersionHistoryAdapter,
@@ -20,6 +24,8 @@ export * from './localBaithakAdapters';
 export * from './httpBaithakAdapters';
 
 export interface BaithakServices {
+  authApi?: BaithakAuthApi;
+  eventApi?: BaithakEventApi;
   solverApi: BaithakSolverApi;
   repairApi: BaithakRepairApi;
   versionApi: BaithakVersionApi;
@@ -42,6 +48,8 @@ export function createBaithakServices(config?: BaithakBackendConfig): BaithakSer
   if (backendConfigured) {
     const httpConfig = { ...config, baseUrl };
     return {
+      authApi: new HttpAuthAdapter(httpConfig),
+      eventApi: new HttpEventAdapter(httpConfig),
       solverApi: new HttpSeatingSolverAdapter(httpConfig),
       repairApi: new HttpSeatingRepairAdapter(httpConfig),
       versionApi: new HttpVersionHistoryAdapter(httpConfig),

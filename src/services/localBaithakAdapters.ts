@@ -1,4 +1,4 @@
-import { runSeatingSolver } from '../engine/seatingSolver';
+import { evaluateSoftScoreForWedding, runSeatingSolver } from '../engine/seatingSolver';
 import { Guest, RepairProposal, SeatingVersion, WeddingProject } from '../types/baithak';
 import {
   BaithakApiError,
@@ -49,6 +49,11 @@ export class LocalSeatingRepairAdapter implements BaithakRepairApi {
       : 'Current Live Plan';
 
     const solverResult = runSeatingSolver({ ...wedding, guests: baselineGuests }, mode);
+    const beforeScore = evaluateSoftScoreForWedding({ ...wedding, guests: baselineGuests });
+    const afterScore = evaluateSoftScoreForWedding(
+      { ...wedding, guests: solverResult.updatedGuests },
+      baselineGuests
+    );
 
     return computeRepairDiff(
       wedding,
@@ -58,7 +63,12 @@ export class LocalSeatingRepairAdapter implements BaithakRepairApi {
       baselineLabel,
       'local-adapter',
       'Generated locally by the browser Repair Adapter (backend repair API not configured).',
-      solverResult.summary.notes
+      solverResult.summary.notes,
+      {
+        softScoreBefore: beforeScore.totalScore,
+        softScoreAfter: afterScore.totalScore,
+        disruptionScore: afterScore.disruptionPenalty,
+      }
     );
   }
 }

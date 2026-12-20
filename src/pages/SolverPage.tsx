@@ -4,20 +4,29 @@ import {
   ArrowRight,
   CheckCircle2,
   Compass,
+  Flame,
   History,
   Lock,
   Play,
   RotateCcw,
+  ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { useBaithak } from '../context/BaithakContext';
 import { VersionHistoryModal } from '../components/versions/VersionHistoryModal';
+
+function formatScoreValue(val: number | undefined): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(1) : '—';
+}
 
 export const SolverPage: React.FC = () => {
   const {
     activeWedding,
     evaluation,
     versions,
+    backendConfigured,
+    authSession,
     isSolving,
     apiError,
     clearApiError,
@@ -37,6 +46,102 @@ export const SolverPage: React.FC = () => {
   const totalSeats = activeWedding.venue.tables.reduce((acc, t) => acc + t.capacity, 0);
   const lockedCount = evaluation.activeGuests.filter((g) => g.lockedSeat && g.assignedTableId).length;
   const assignedGuests = evaluation.activeGuests.filter((g) => Boolean(g.assignedTableId));
+  const lastRun = activeWedding.lastSolverRun;
+  const softScore = lastRun?.softScore;
+  const isBackendRun = Boolean(backendConfigured && authSession && activeWedding.ownerSub);
+
+  const scoreRows: Array<{
+    key: string;
+    label: string;
+    value: number | undefined;
+    direction: 'Higher is better' | 'Lower is better';
+    description: string;
+    isPenalty?: boolean;
+  }> = [
+    {
+      key: 'warmth',
+      label: 'Thermal Comfort',
+      value: softScore?.warmthScore,
+      direction: 'Higher is better',
+      description: 'Warm/neutral placement for cold-sensitive & elder guests.',
+    },
+    {
+      key: 'heater',
+      label: 'Heater Proximity',
+      value: softScore?.heaterProximityScore,
+      direction: 'Higher is better',
+      description: 'Tables near venue heaters for warmth-priority guests.',
+    },
+    {
+      key: 'vipStage',
+      label: 'VIP & Stage Proximity',
+      value: softScore?.vipStageScore,
+      direction: 'Higher is better',
+      description: 'VIP host tables and stage-zone preference alignment.',
+    },
+    {
+      key: 'social',
+      label: 'Social Cohesion',
+      value: softScore?.socialPreferenceScore,
+      direction: 'Higher is better',
+      description: 'Soft togetherness, side/category affinity & seating requests.',
+    },
+    {
+      key: 'area',
+      label: 'Preferred Area',
+      value: softScore?.preferredAreaScore,
+      direction: 'Higher is better',
+      description: 'Satisfaction of explicit venue area preference rules.',
+    },
+    {
+      key: 'keepApart',
+      label: 'Keep-Apart Distance',
+      value: softScore?.keepApartDistanceScore,
+      direction: 'Higher is better',
+      description: 'Physical distance separating restricted guest pairs.',
+    },
+    {
+      key: 'balance',
+      label: 'Table Balance',
+      value: softScore?.balanceScore,
+      direction: 'Higher is better',
+      description: 'Optimal table fill ratios and balanced table composition.',
+    },
+    {
+      key: 'disruption',
+      label: 'Disruption Penalty',
+      value: softScore?.disruptionPenalty,
+      direction: 'Lower is better',
+      description: 'Penalty deducted for moving previously seated households.',
+      isPenalty: true,
+    },
+  ];
+
+  const computedSum =
+    softScore &&
+    [
+      softScore.warmthScore,
+      softScore.heaterProximityScore,
+      softScore.vipStageScore,
+      softScore.socialPreferenceScore,
+      softScore.preferredAreaScore,
+      softScore.keepApartDistanceScore,
+      softScore.balanceScore,
+    ].some((v) => typeof v === 'number' && Number.isFinite(v))
+      ? Math.round(
+          ((softScore.warmthScore ?? 0) +
+            (softScore.heaterProximityScore ?? 0) +
+            (softScore.vipStageScore ?? 0) +
+            (softScore.socialPreferenceScore ?? 0) +
+            (softScore.preferredAreaScore ?? 0) +
+            (softScore.keepApartDistanceScore ?? 0) +
+            (softScore.balanceScore ?? 0) -
+            (softScore.disruptionPenalty ?? 0)) *
+            1000
+        ) / 1000
+      : undefined;
+
+  const overallSoftScore = softScore?.totalScore ?? computedSum;
 
   return (
     <div className="space-y-8">
@@ -47,8 +152,8 @@ export const SolverPage: React.FC = () => {
             Seating Solver
           </h1>
           <p className="mt-1 text-sm text-[#8D7B68] max-w-2xl">
-            Run deterministic constraint optimization across all confirmed guests, family
-            households, step-free requirements, and separation rules.
+            Run constraint optimization across all confirmed guests, family households, step-free
+            requirements, thermal comfort zones, and separation rules.
           </p>
         </div>
 
@@ -106,11 +211,11 @@ export const SolverPage: React.FC = () => {
           <div className="lg:col-span-7 space-y-5">
             <div>
               <h2 className="font-editorial text-2xl font-semibold text-[#302C27]">
-                Optimization Mode & Constraints
+                Optimization Mode &amp; Constraints
               </h2>
               <p className="mt-1 text-sm text-[#8D7B68]">
-                Every seat assignment is computed directly from your active guest list, venue
-                capacities, and enabled seating rules.
+                Hard constraints must always have 0 violations before a plan is marked valid; soft
+                preferences are scored and optimized separately.
               </p>
             </div>
 
@@ -152,8 +257,8 @@ export const SolverPage: React.FC = () => {
                   <Compass className="h-4 w-4 text-[#35463D]" />
                 </div>
                 <p className="mt-1.5 text-xs text-[#8D7B68] leading-relaxed">
-                  Releases all locks and computes a fresh seating assignment from scratch across all
-                  tables.
+                  Releases seat locks (keeping explicit household pins) and computes a fresh
+                  assignment across all tables.
                 </p>
               </button>
             </div>
@@ -162,7 +267,7 @@ export const SolverPage: React.FC = () => {
               <button
                 type="button"
                 disabled={isSolving || activeWedding.venue.tables.length === 0}
-                onClick={() => executeSolver(solverMode)}
+                onClick={() => void executeSolver(solverMode)}
                 className="inline-flex items-center gap-2.5 rounded-lg bg-[#B68A50] px-6 py-3 text-sm font-medium text-[#FFFDF8] transition-colors hover:bg-[#9C733E] disabled:opacity-60 whitespace-nowrap"
               >
                 <Play className="h-4 w-4" />
@@ -175,13 +280,18 @@ export const SolverPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Pre-flight / Latest Run Diagnostic */}
+          {/* Hard-Constraint Verification Summary */}
           <div className="lg:col-span-5 rounded-xl border border-[#D9C5A5]/80 bg-[#F7F3EA]/65 p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-[#302C27]">Current Plan Evaluation</h3>
-              {activeWedding.lastSolverRun && (
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#35463D]" />
+                <h3 className="text-sm font-semibold text-[#302C27]">
+                  Hard Constraint Verification
+                </h3>
+              </div>
+              {lastRun && (
                 <span className="font-mono text-[11px] text-[#8D7B68]">
-                  Last run {activeWedding.lastSolverRun.ranAt}
+                  Last run {lastRun.ranAt}
                 </span>
               )}
             </div>
@@ -210,7 +320,7 @@ export const SolverPage: React.FC = () => {
                 </p>
               </div>
               <div className="rounded-lg border border-[#D9C5A5]/70 bg-[#FFFDF8] p-3">
-                <p className="text-xs text-[#8D7B68]">Conflicts</p>
+                <p className="text-xs text-[#8D7B68]">Hard Violations</p>
                 <p
                   className={`mt-1 font-mono text-xl font-medium tabular-nums ${
                     evaluation.conflicts.length > 0 ? 'text-[#A93B32]' : 'text-[#2E6B4E]'
@@ -221,18 +331,110 @@ export const SolverPage: React.FC = () => {
               </div>
             </div>
 
-            {activeWedding.lastSolverRun ? (
-              <p className="text-xs text-[#302C27] leading-relaxed">
-                {activeWedding.lastSolverRun.notes}
-              </p>
+            {lastRun ? (
+              <p className="text-xs text-[#302C27] leading-relaxed">{lastRun.notes}</p>
             ) : (
               <p className="text-xs text-[#8D7B68] leading-relaxed">
-                The current layout reflects initial draft placements. Run the solver to optimize
-                all guests against your active rules.
+                The current layout reflects draft placements. Run the solver to verify hard
+                constraints and score comfort objectives.
               </p>
             )}
           </div>
         </div>
+      </section>
+
+      {/* Real Soft Optimization Score Breakdown */}
+      <section
+        aria-label="Soft Optimization Score Breakdown"
+        className="rounded-xl border border-[#D9C5A5] bg-[#FFFDF8] p-6 space-y-5"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[#D9C5A5]/60 pb-4">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#35463D]">
+              <Sparkles className="h-4 w-4 text-[#B68A50]" />
+              <span>
+                {isBackendRun
+                  ? 'Measured by Backend Optimizer (SoftScoreBreakdown)'
+                  : 'Calculated by Local Workspace Solver'}
+              </span>
+            </div>
+            <h2 className="font-editorial mt-1 text-2xl font-semibold text-[#302C27]">
+              Soft Optimization Score Breakdown
+            </h2>
+            <p className="mt-1 text-xs text-[#8D7B68]">
+              Soft scores measure comfort, warmth, VIP staging, and social quality after all hard
+              constraints pass.{' '}
+              <span className="font-mono text-[#302C27]">
+                Total = Thermal + Heater + VIP/Stage + Social + Area + Keep-Apart + Balance −
+                Disruption
+              </span>
+            </p>
+          </div>
+
+          <div className="rounded-xl border border-[#B68A50]/50 bg-[#F7F3EA]/75 px-4 py-3 text-right shrink-0">
+            <p className="text-[11px] font-medium text-[#8D7B68]">Overall Soft Score</p>
+            <p className="mt-0.5 font-mono text-2xl font-semibold text-[#35463D] tabular-nums">
+              {formatScoreValue(overallSoftScore)}
+            </p>
+            <p className="text-[10px] text-[#2E6B4E] font-medium">Higher is better</p>
+          </div>
+        </div>
+
+        {!softScore ? (
+          <div className="rounded-lg border border-dashed border-[#D9C5A5] bg-[#F7F3EA]/40 p-6 text-center">
+            <Flame className="mx-auto h-5 w-5 text-[#B68A50]" />
+            <p className="mt-2 text-sm font-medium text-[#302C27]">
+              No solver score breakdown recorded yet
+            </p>
+            <p className="mt-1 text-xs text-[#8D7B68]">
+              Click &ldquo;Run Seating Solver&rdquo; above to compute a verified plan and inspect
+              the real soft-score breakdown.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            {scoreRows.map((item) => (
+              <div
+                key={item.key}
+                className={`rounded-xl border p-4 flex flex-col justify-between gap-2 ${
+                  item.isPenalty
+                    ? 'border-[#D9C5A5] bg-[#F7F3EA]/45'
+                    : 'border-[#D9C5A5]/80 bg-[#FFFDF8]'
+                }`}
+              >
+                <div>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <p className="text-xs font-semibold text-[#302C27]">{item.label}</p>
+                    <span
+                      className={`font-mono text-lg font-semibold tabular-nums ${
+                        item.isPenalty && (item.value ?? 0) > 0
+                          ? 'text-[#B4691E]'
+                          : typeof item.value === 'number' && item.value < 0
+                          ? 'text-[#A93B32]'
+                          : 'text-[#35463D]'
+                      }`}
+                    >
+                      {item.isPenalty && typeof item.value === 'number' && item.value > 0
+                        ? `-${formatScoreValue(item.value)}`
+                        : formatScoreValue(item.value)}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-[#8D7B68] leading-snug">
+                    {item.description}
+                  </p>
+                </div>
+
+                <p
+                  className={`text-[10px] font-medium ${
+                    item.isPenalty ? 'text-[#8C6432]' : 'text-[#2E6B4E]'
+                  }`}
+                >
+                  {item.direction}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       {/* Conflicts & Unassigned Alert Banner (honest reporting) */}
@@ -242,7 +444,8 @@ export const SolverPage: React.FC = () => {
             <div className="flex items-center gap-2.5">
               <AlertTriangle className="h-5 w-5 text-[#B4691E]" />
               <h2 className="font-editorial text-2xl font-semibold text-[#302C27]">
-                Items Requiring Attention ({evaluation.conflicts.length + evaluation.unassignedGuests.length})
+                Items Requiring Attention (
+                {evaluation.conflicts.length + evaluation.unassignedGuests.length})
               </h2>
             </div>
             <button
@@ -250,7 +453,7 @@ export const SolverPage: React.FC = () => {
               onClick={() => navigateTo('repair-review')}
               className="rounded-lg bg-[#35463D] px-4 py-2 text-xs font-medium text-[#FFFDF8] hover:bg-[#2A3830]"
             >
-              Resolve in Repair & Review
+              Resolve in Repair &amp; Review
             </button>
           </div>
 
@@ -295,7 +498,7 @@ export const SolverPage: React.FC = () => {
           {evaluation.conflicts.length === 0 && evaluation.unassignedGuests.length === 0 && (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#2E6B4E]">
               <CheckCircle2 className="h-4 w-4" />
-              <span>Zero conflicts detected</span>
+              <span>Zero hard violations detected</span>
             </span>
           )}
         </div>

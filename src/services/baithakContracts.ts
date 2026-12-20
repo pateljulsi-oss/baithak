@@ -1,12 +1,21 @@
-import { evaluateSeatingPlan, runSeatingSolver } from '../engine/seatingSolver';
 import {
+  evaluateSeatingPlan,
+  evaluateSoftScoreForWedding,
+  runSeatingSolver,
+} from '../engine/seatingSolver';
+import {
+  AuthSession,
   Guest,
+  Household,
   MovedGuestRecord,
   RepairGuestDelta,
   RepairProposal,
+  SeatingRule,
   SeatingVersion,
   SeatingVersionAssignment,
+  SoftScoreBreakdown,
   SolverRunSummary,
+  Venue,
   WeddingProject,
 } from '../types/baithak';
 
@@ -15,18 +24,25 @@ export type AdapterKind = 'local-adapter' | 'backend-api';
 export interface SolveSeatingRequest {
   wedding: WeddingProject;
   mode: 'respect_locks' | 'full_reoptimize';
+  seed?: number;
+  timeBudgetMs?: number;
 }
 
 export interface SolveSeatingResponse {
   updatedGuests: Guest[];
   summary: SolverRunSummary;
   adapterOrigin: AdapterKind;
+  revision?: number;
+  versionSnapshot?: SeatingVersion;
 }
 
 export interface RepairPlanRequest {
   wedding: WeddingProject;
   mode: 'respect_locks' | 'full_reoptimize';
   baselineVersion?: SeatingVersion | null;
+  apply?: boolean;
+  seed?: number;
+  timeBudgetMs?: number;
 }
 
 export interface SaveVersionRequest {
@@ -43,12 +59,140 @@ export interface RestoreVersionRequest {
 export interface RestoreVersionResponse {
   version: SeatingVersion;
   restoredGuests: Guest[];
+  revision?: number;
+}
+
+export interface RegisterRequest {
+  email: string;
+  password: string;
+  name?: string;
+}
+
+export interface RegisterResponse {
+  userSub: string;
+  userConfirmed: boolean;
+  message: string;
+}
+
+export interface ConfirmRegistrationRequest {
+  email: string;
+  confirmationCode: string;
+}
+
+export interface LoginRequest {
+  email: string;
+  password: string;
+}
+
+export interface OrganiserProfile {
+  sub: string;
+  email: string;
+  username: string;
+}
+
+export interface CreateEventPayload {
+  name: string;
+  coupleNames?: string;
+  eventDate?: string;
+  city?: string;
+}
+
+export interface PublicLookupStatus {
+  eventId: string;
+  revision: number;
+  publicLookupEnabled: boolean;
+  lookupToken: string | null;
+}
+
+export interface PublicFindResult {
+  found: boolean;
+  eventName: string | null;
+  guestName: string | null;
+  tableName: string | null;
+  areaName: string | null;
+  message: string;
+}
+
+export interface ValidatePlacementPayload {
+  guestId: string;
+  targetTableId: string | null;
+  swapWithGuestId?: string | null;
+  mode?: 'respect_locks' | 'full_reoptimize';
+  currentGuestAssignments?: Record<string, string | null>;
+}
+
+export interface ValidatePlacementResult {
+  isValid: boolean;
+  reason: string | null;
+}
+
+export interface BaithakAuthApi {
+  readonly kind: AdapterKind;
+  register(payload: RegisterRequest): Promise<RegisterResponse>;
+  confirmRegistration(payload: ConfirmRegistrationRequest): Promise<{ message: string }>;
+  login(payload: LoginRequest): Promise<AuthSession>;
+  logout(accessToken?: string): Promise<{ message: string }>;
+  getCurrentOrganiser(): Promise<OrganiserProfile>;
+}
+
+export interface BaithakEventApi {
+  readonly kind: AdapterKind;
+  listEvents(): Promise<WeddingProject[]>;
+  getEvent(eventId: string): Promise<WeddingProject>;
+  createEvent(payload: CreateEventPayload): Promise<WeddingProject>;
+  deleteEvent(eventId: string): Promise<void>;
+  saveVenue(eventId: string, venue: Venue, expectedRevision: number): Promise<WeddingProject>;
+  syncHouseholdsAndGuests(
+    eventId: string,
+    guests: Guest[],
+    expectedRevision: number,
+    importId?: string,
+    households?: Household[]
+  ): Promise<{ revision: number; households: Household[]; guests: Guest[] }>;
+  updateHouseholdPin(
+    eventId: string,
+    householdId: string,
+    pinnedTableId: string | null,
+    expectedRevision: number,
+    householdGuests?: Guest[]
+  ): Promise<{ revision: number; households: Household[]; guests: Guest[] }>;
+  importGuestsCsv(
+    eventId: string,
+    csvText: string,
+    expectedRevision: number,
+    importId?: string
+  ): Promise<{ revision: number; households: Household[]; guests: Guest[] }>;
+  deleteGuest(
+    eventId: string,
+    guestId: string,
+    expectedRevision: number
+  ): Promise<{ revision: number; households: Household[]; guests: Guest[] }>;
+  addRule(
+    eventId: string,
+    rule: Omit<SeatingRule, 'id'> & { id?: string },
+    expectedRevision: number
+  ): Promise<{ revision: number; rules: SeatingRule[] }>;
+  updateRule(
+    eventId: string,
+    rule: SeatingRule,
+    expectedRevision: number
+  ): Promise<{ revision: number; rules: SeatingRule[] }>;
+  deleteRule(
+    eventId: string,
+    ruleId: string,
+    expectedRevision: number
+  ): Promise<{ revision: number; rules: SeatingRule[] }>;
+  validatePlacement(
+    eventId: string,
+    payload: ValidatePlacementPayload
+  ): Promise<ValidatePlacementResult>;
+  enablePublicLookup(eventId: string, expectedRevision: number): Promise<PublicLookupStatus>;
+  revokePublicLookup(eventId: string, expectedRevision: number): Promise<PublicLookupStatus>;
+  findPublicSeat(token: string, guestName: string): Promise<PublicFindResult>;
 }
 
 /**
  * Typed Backend Service Contracts for BAITHAK.
- * Local adapters implement these for browser-only operation; HTTP adapters
- * implement these against a configured backend API (`VITE_BAITHAK_API_BASE_URL`).
  */
 export interface BaithakSolverApi {
   readonly kind: AdapterKind;
@@ -67,19 +211,36 @@ export interface BaithakVersionApi {
   restoreVersion(request: RestoreVersionRequest): Promise<RestoreVersionResponse>;
 }
 
+export type BaithakErrorCode =
+  | 'NETWORK_ERROR'
+  | 'HTTP_ERROR'
+  | 'INVALID_RESPONSE'
+  | 'NOT_FOUND'
+  | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
+  | 'REVISION_CONFLICT'
+  | 'VALIDATION_ERROR'
+  | 'RATE_LIMITED';
+
 export class BaithakApiError extends Error {
   readonly status?: number;
-  readonly code: 'NETWORK_ERROR' | 'HTTP_ERROR' | 'INVALID_RESPONSE' | 'NOT_FOUND';
+  readonly code: BaithakErrorCode;
+  readonly backendErrorCode?: string;
+  readonly details?: string[];
 
   constructor(
     message: string,
-    code: 'NETWORK_ERROR' | 'HTTP_ERROR' | 'INVALID_RESPONSE' | 'NOT_FOUND',
-    status?: number
+    code: BaithakErrorCode,
+    status?: number,
+    backendErrorCode?: string,
+    details?: string[]
   ) {
     super(message);
     this.name = 'BaithakApiError';
     this.code = code;
     this.status = status;
+    this.backendErrorCode = backendErrorCode;
+    this.details = details;
   }
 }
 
@@ -93,6 +254,8 @@ export interface BaithakBackendConfig {
   baseUrl?: string;
   endpoints?: BaithakBackendEndpoints;
   headers?: Record<string, string>;
+  getAccessToken?: () => string | null;
+  onUnauthorized?: () => void;
 }
 
 function buildAssignmentsList(wedding: WeddingProject): SeatingVersionAssignment[] {
@@ -113,10 +276,17 @@ export function createSnapshotFromWedding(
   versionNumber: number,
   label: string,
   source: SeatingVersion['source'],
-  adapterOrigin: AdapterKind = 'local-adapter'
+  adapterOrigin: AdapterKind = 'local-adapter',
+  softScore?: SoftScoreBreakdown
 ): SeatingVersion {
   const evaluation = evaluateSeatingPlan(wedding);
   const seatedCount = evaluation.activeGuests.filter((g) => Boolean(g.assignedTableId)).length;
+  const resolvedSoftScore =
+    softScore ??
+    (adapterOrigin === 'local-adapter'
+      ? evaluateSoftScoreForWedding(wedding)
+      : wedding.lastSolverRun?.softScore);
+
   return {
     id: `ver-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     versionNumber,
@@ -131,6 +301,7 @@ export function createSnapshotFromWedding(
       conflictCount: evaluation.conflicts.length,
       totalGuests: wedding.guests.length,
     },
+    softScore: resolvedSoftScore,
   };
 }
 
@@ -142,7 +313,12 @@ export function computeRepairDiff(
   baselineLabel: string,
   adapterOrigin: AdapterKind,
   adapterNotice: string,
-  notes: string
+  notes: string,
+  scoreMetrics?: {
+    softScoreBefore?: number;
+    softScoreAfter?: number;
+    disruptionScore?: number;
+  }
 ): RepairProposal {
   const tablesMap = new Map(wedding.venue.tables.map((t) => [t.id, t]));
   const prevMap = new Map(previousGuests.map((g) => [g.id, g]));
@@ -247,6 +423,9 @@ export function computeRepairDiff(
     rulesSatisfiedBefore: evalBefore.rulesSatisfied,
     rulesSatisfiedAfter: evalAfter.rulesSatisfied,
     rulesEvaluated: evalAfter.rulesEvaluated,
+    softScoreBefore: scoreMetrics?.softScoreBefore,
+    softScoreAfter: scoreMetrics?.softScoreAfter,
+    disruptionScore: scoreMetrics?.disruptionScore,
     notes,
   };
 }
@@ -283,4 +462,4 @@ export function reconstructGuestsFromVersion(
   });
 }
 
-export { evaluateSeatingPlan, runSeatingSolver };
+export { evaluateSeatingPlan, evaluateSoftScoreForWedding, runSeatingSolver };
