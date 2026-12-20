@@ -28,3 +28,4 @@ backend/.aws-sam/
 .DS_Store
 Thumbs.db
 *.log
+backend/sam-openapi.json
